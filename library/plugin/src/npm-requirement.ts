@@ -75,6 +75,12 @@ export function npmNeededBecause(
   if (dependencies.length > 0) {
     reasons.push(`it depends on ${listed(dependencies)}, which npm resolves and downloads`);
   }
+  return [...reasons, ...npmInstallSteps(manifest, bindingGyp)];
+}
+
+/** Install hooks and native compilation are required even if the JS entry is already bundled. */
+export function npmInstallSteps(manifest: PackageManifest, bindingGyp: boolean): string[] {
+  const reasons: string[] = [];
   const scripts =
     typeof manifest.scripts === "object" && manifest.scripts !== null
       ? (manifest.scripts as Record<string, unknown>)

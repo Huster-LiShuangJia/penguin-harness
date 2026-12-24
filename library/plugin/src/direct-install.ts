@@ -70,9 +70,9 @@ import { isInstallCancelled, throwIfCancelled } from "./install-cancel.js";
 import { parsePluginSource } from "./source.js";
 import {
   collidingPaths,
-  extractTarballToDirectory,
+  extractPackage,
+  markPackageBins,
   TarballError,
-  type ExtractedTarball,
   type TarballFile,
 } from "./tarball.js";
 import { pickRegistryVersion, savedRange, type RegistryDocument } from "./version-pick.js";
@@ -197,40 +197,23 @@ async function extractAndVetTarball(
   expectedVersion: string | null,
   io: WithoutNpm,
 ): Promise<{ manifest: PackageManifest; version: string }> {
-  let extracted: ExtractedTarball;
+  let extracted;
   try {
-    extracted = await extractTarballToDirectory(tarballPath, stagedDir, {
+    extracted = await extractPackage(tarballPath, stagedDir, expectedName, expectedVersion, {
       maxUnpackedBytes: io.limits?.unpackedMaxBytes,
     });
   } catch (err) {
     if (err instanceof TarballError) throw refusal(`${label}: ${err.message}`);
     throw err;
   }
-  let manifest: PackageManifest | null = null;
-  try {
-    manifest =
-      extracted.manifestText === null
-        ? null
-        : (JSON.parse(extracted.manifestText) as PackageManifest);
-  } catch {
-    manifest = null;
-  }
-  if (manifest === null || typeof manifest !== "object") {
-    throw refusal(`${label}: the tarball carries no readable package.json; it is not installed`);
-  }
-  const version = typeof manifest.version === "string" ? manifest.version : "";
-  const effectiveLabel = expectedVersion === null ? `${expectedName}@${version}` : label;
-  const targetVersion = expectedVersion ?? version;
-  if (manifest.name !== expectedName || manifest.version !== targetVersion) {
-    throw refusal(
-      `${effectiveLabel}: the tarball's package.json says ${JSON.stringify(manifest.name)}@${JSON.stringify(manifest.version)}, not the ${effectiveLabel} that was asked for; it is not installed`,
-    );
-  }
-  admit(effectiveLabel, manifest, extracted.hasBindingGyp, io);
-  for (const target of Object.values(normalizedBins(manifest, { files: extracted.files }))) {
-    const file = path.join(stagedDir, ...target.split("/"));
-    await fs.chmod(file, 0o755).catch(() => undefined);
-  }
+  const { manifest, version } = extracted;
+  admit(
+    expectedVersion === null ? `${expectedName}@${version}` : label,
+    manifest,
+    extracted.hasBindingGyp,
+    io,
+  );
+  await markPackageBins(stagedDir, manifest, extracted.files);
   return { manifest, version };
 }
 

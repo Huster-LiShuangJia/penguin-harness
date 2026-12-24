@@ -90,13 +90,19 @@ class PenguinProduct {
     installGlobalProxyDispatcher();
     this.config = resolveServerConfig();
     this.config.port = this.server.port;
-    this.reportListening();
 
     try {
+      const firstLaunch = process.argv.includes("--onboard");
+      if (firstLaunch) {
+        const { runOnboardingApp } = await import("./onboarding/app.js");
+        if (this.signals.isShuttingDown()) return;
+        await runOnboardingApp(this.server, this.getHost(), this.config.root, this.signals);
+      }
       if (this.signals.isShuttingDown()) return;
+      this.reportListening();
       await this.migrateDataRoot();
       if (this.signals.isShuttingDown()) return;
-      await this.syncCarriedImage();
+      if (!firstLaunch) await this.syncCarriedImage();
       if (this.signals.isShuttingDown()) return;
       await this.startPlatform();
       if (this.signals.isShuttingDown()) return;
@@ -128,9 +134,14 @@ class PenguinProduct {
     if (this.signals.isShuttingDown()) throw SHUTTING_DOWN;
   }
 
+  private getHost(): ServerHmrHost {
+    return (this.host ??= new HmrHost<PlatformApi>(this.config.root, packagedPlatform, ({ api }) =>
+      api.business?.() ? null : "the restored platform did not provide a server application",
+    ));
+  }
+
   private async startPlatform(): Promise<void> {
-    const host = new HmrHost<PlatformApi>(this.config.root, packagedPlatform);
-    this.host = host;
+    const host = this.getHost();
     try {
       await this.runTracked(async () => {
         await hmrMain(
@@ -185,13 +196,18 @@ class PenguinProduct {
     this.progress.step("sync-harness-image");
     await this.runTracked(async () => {
       const outcome = await syncCarriedImage(this.config.root, carriedBody());
+      if (outcome.kind === "broken") {
+        throw new Error(
+          `Unsafe or inaccessible Home storage in ${path.join(this.config.root, "hmr")}: ${outcome.reason}`,
+        );
+      }
       if (outcome.kind === "copied") {
         console.log(
           `[server] harness image copied into ${this.config.root}` +
             (outcome.source.revision ? ` (${outcome.source.revision})` : ""),
         );
       } else if (outcome.kind === "failed") {
-        console.warn(`[server] could not copy the harness image: ${outcome.detail}`);
+        console.warn(`[server] could not provision the harness image: ${outcome.detail}`);
       }
     });
   }
@@ -221,7 +237,6 @@ class PenguinProduct {
 
   private async loadPlugins(host: ServerHmrHost): Promise<void> {
     this.progress.step("load-plugins");
-    this.host = host;
     ensurePluginPlatformPorts();
     this.plugins = await loadPluginHost(host.resources, this.config.root);
   }

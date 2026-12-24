@@ -1,28 +1,16 @@
 /**
  * Package tarball inspection and streaming extraction backed by npm's authoritative `tar`
- * (`node-tar` v8) reader:
- *
- * - `extractTarballToDirectory(filePath, destDir)`: streams a verified tarball from disk
- *   directly into a staging directory in constant O(1) memory (no hardcoded file-size,
- *   unpacked-size, or file-count caps unless explicitly supplied by a caller), while enforcing
- *   path safety (no absolute paths, `..`, backslashes, colons, or case/Unicode collisions) and
- *   ignoring links/devices/FIFOs.
- * - `readTarballPackageJson(filePath)`: streams a staged tarball from disk in constant O(1)
- *   memory to read only the package-root `package.json` text, skipping the bodies of all other
- *   entries of any size unread.
- * - `readPackageTarball(archive)`: synchronous in-memory parser for callers/tests that already
- *   hold a tarball buffer.
- *
- * Every reader runs tar's `strict` mode, so an archive that other tar programs would read
- * differently (tar's `TAR_BAD_ARCHIVE`) is refused rather than half-read, and sets no
- * decompression ratio limit: a package compresses as well as it compresses, and the caps a caller
- * passes are what bound it.
+ * (`node-tar` v8) reader. Supports ordinary plugin extraction and strict layout/package
+ * staging (top-directory check, allowed roots, safe relative symlinks, incremental O(N)
+ * collision tracking). Neither path resolves application entry points or executes package code.
  */
-import { createReadStream, createWriteStream, type WriteStream } from "node:fs";
+import { createReadStream, createWriteStream, type ReadStream, type WriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import * as tar from "tar";
+import type { PackageManifest } from "./npm-requirement.js";
+import { normalizedBins } from "./package-bin.js";
 
 /** One regular file of the package, by its path inside the package. */
 export interface TarballFile {
@@ -37,6 +25,29 @@ export interface TarballLimits {
   maxFiles?: number | undefined;
 }
 
+/** Incremental O(N) case/Unicode and file-vs-directory collision tracker. */
+export interface PathCollisionTracker {
+  addDir(raw: string): [string, string] | null;
+  addLeaf(raw: string): [string, string] | null;
+  hasLeaf(raw: string): boolean;
+}
+
+/** Streaming extraction options extending {@link TarballLimits}. */
+export interface ExtractTarballOptions extends TarballLimits {
+  expectedTop?: string | undefined;
+  symlinks?: "ignore" | "preserve" | undefined;
+  allowedRoots?: readonly string[] | undefined;
+  collisions?: PathCollisionTracker | undefined;
+  requireGzip?: boolean | undefined;
+  skipEntry?:
+    | ((
+        relPath: string,
+        kind: "dir" | "file" | "symlink",
+        entry: { size?: number | undefined; body: AsyncIterable<Uint8Array> },
+      ) => Promise<boolean>)
+    | undefined;
+}
+
 /** Summary returned by streaming tarball extraction into a staging directory. */
 export interface ExtractedTarball {
   /** Raw UTF-8 text of package-root `package.json`, or null if absent. */
@@ -45,28 +56,154 @@ export interface ExtractedTarball {
   hasBindingGyp: boolean;
   /** Relative POSIX paths of every regular file extracted into `destDir`. */
   files: string[];
+  symlinks?: string[];
 }
 
 /** The archive is refused; the message says why, naming the entry when one is to blame. */
 export class TarballError extends Error {}
 
-/**
- * The path of an entry inside the package, its first segment stripped; null when nothing is
- * left (the top directory itself). Throws for a path that could land outside the package.
- */
-function packagePath(raw: string): string | null {
-  const unsafe = (why: string) =>
-    new TarballError(`the tarball's entry ${JSON.stringify(raw)} ${why}; nothing is installed`);
-  if (raw.startsWith("/") || /^[A-Za-z]:/.test(raw)) throw unsafe("is an absolute path");
-  if (raw.includes("\\")) throw unsafe("carries a backslash");
-  const segments = raw.split("/").filter((s) => s !== "" && s !== ".");
-  if (segments.includes("..")) throw unsafe("climbs out of the package with ..");
-  if (segments.some((s) => s.includes(":"))) throw unsafe("carries a colon");
-  const inside = segments.slice(1);
-  return inside.length === 0 ? null : inside.join("/");
+const READ_OPTIONS = { strict: true, maxDecompressionRatio: Infinity } as const;
+const UNSAFE_PATH_RE = /[\0\\]|^\/|^[A-Za-z]:/;
+const foldPath = (p: string): string => p.normalize("NFC").toLowerCase();
+
+export function isSameOrInside(child: string, parent: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
-/** Maps an error of the tar reader, zlib or the file system into a clear `TarballError`. */
+const isWithinRoot = (rel: string, root: string): boolean =>
+  rel === root || rel.startsWith(`${root}/`);
+const isRegularTarEntry = (entry: tar.EntryData): boolean =>
+  (entry.type === "File" || entry.type === "ContiguousFile") && !entry.path.endsWith("/");
+
+function isAllowedInRoots(
+  rel: string,
+  kind: "dir" | "file" | "symlink",
+  roots: readonly string[],
+): boolean {
+  return (
+    roots.some((r) => rel.startsWith(`${r}/`)) ||
+    (kind === "dir" && roots.some((r) => r === rel || r.startsWith(`${rel}/`)))
+  );
+}
+
+/** Strips the archive's top segment and refuses unsafe paths. */
+function parseArchivePath(
+  raw: string,
+  expectedTop: string | undefined,
+  strictKind?: "dir" | "file" | "symlink",
+): string | null {
+  const unsafe = (why: string) =>
+    new TarballError(`the tarball's entry ${JSON.stringify(raw)} ${why}; nothing is installed`);
+  if (!raw || raw.includes("\0")) throw unsafe("carries a NUL byte");
+  if (raw.startsWith("/") || /^[A-Za-z]:/.test(raw)) throw unsafe("is an absolute path");
+  if (raw.includes("\\")) throw unsafe("carries a backslash");
+  let segments: string[];
+  if (strictKind !== undefined) {
+    let norm = raw.startsWith("./") ? raw.slice(2) : raw;
+    if (strictKind === "dir") norm = norm.endsWith("/") ? norm.slice(0, -1) : norm;
+    else if (norm.endsWith("/")) throw unsafe("ends with /");
+    segments = norm.split("/");
+    if (segments.some((s) => !s || s === "." || s === "..")) {
+      throw unsafe("climbs out of the package with ..");
+    }
+  } else {
+    segments = raw.split("/").filter((s) => s !== "" && s !== ".");
+    if (segments.includes("..")) throw unsafe("climbs out of the package with ..");
+  }
+  if (segments.some((s) => s.includes(":"))) throw unsafe("carries a colon");
+  if (expectedTop !== undefined && segments[0] !== expectedTop) {
+    throw new TarballError(`path ${JSON.stringify(raw)} outside ${expectedTop}/`);
+  }
+  const inside = segments.slice(1);
+  if (inside.length === 0) {
+    if (strictKind !== undefined && strictKind !== "dir") {
+      throw new TarballError(`root ${segments[0] ?? ""} must be a directory`);
+    }
+    return null;
+  }
+  return inside.join("/");
+}
+
+function validateSymlinkTarget(
+  target: string,
+  insidePath: string,
+  rootName: string,
+  allowedRoots?: readonly string[],
+): void {
+  if (!target || UNSAFE_PATH_RE.test(target)) {
+    throw new TarballError(`unsafe symlink target ${JSON.stringify(target)}`);
+  }
+  const stack = insidePath.split("/").slice(0, -1);
+  for (const seg of target.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length === 0) throw new TarballError(`symlink escapes ${rootName}/`);
+      stack.pop();
+    } else {
+      if (seg.includes(":")) throw new TarballError("symlink target contains colon");
+      stack.push(seg);
+    }
+  }
+  const resolvedRel = stack.join("/");
+  if (
+    !resolvedRel ||
+    (allowedRoots !== undefined && !allowedRoots.some((r) => isWithinRoot(resolvedRel, r)))
+  ) {
+    throw new TarballError(`symlink enters disallowed target ${JSON.stringify(target)}`);
+  }
+}
+
+async function verifyExtractedSymlinks(
+  symlinks: readonly { relPath: string; target: string }[],
+  destDir: string,
+  rootLabel: string,
+  allowedRoots?: readonly string[],
+): Promise<void> {
+  if (symlinks.length === 0) return;
+  const realRoot = await fs.realpath(destDir);
+  for (const { relPath } of symlinks) {
+    const label = `${rootLabel}/${relPath}`;
+    let resolved: string;
+    try {
+      resolved = await fs.realpath(path.join(realRoot, ...relPath.split("/")));
+    } catch (err) {
+      throw new TarballError(
+        `staged symlink ${label} has invalid target: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (resolved === realRoot || !isSameOrInside(resolved, realRoot)) {
+      throw new TarballError(`staged symlink ${label} escapes ${rootLabel}/`);
+    }
+    if (allowedRoots !== undefined) {
+      const rel = path.relative(realRoot, resolved).split(path.sep).join("/");
+      if (!allowedRoots.some((r) => isWithinRoot(rel, r))) {
+        throw new TarballError(`staged symlink ${label} enters disallowed subtree ${rel}`);
+      }
+    }
+  }
+}
+
+const checksumError = () =>
+  new TarballError("the tarball header checksum does not match; it is not installed");
+const unpackedCapError = (maxUnpackedBytes: number) =>
+  new TarballError(
+    `the tarball unpacks to more than ${Math.round(maxUnpackedBytes / 1024 / 1024)} MB; it is not installed`,
+  );
+const collisionError = ([a, b]: [string, string]) =>
+  new TarballError(
+    `the tarball's entries ${JSON.stringify(a)} and ${JSON.stringify(b)} would land on one path on some file systems; it is not installed`,
+  );
+
+function isNoEntries(err: unknown): boolean {
+  const e = err as { tarCode?: unknown; message?: unknown } | null;
+  return (
+    e?.tarCode === "TAR_BAD_ARCHIVE" &&
+    typeof e.message === "string" &&
+    /unrecognized archive format/i.test(e.message)
+  );
+}
+
 function mapTarError(err: unknown, gzipped: boolean): TarballError {
   if (err instanceof TarballError) return err;
   const code = (err as { code?: unknown } | null)?.code;
@@ -91,47 +228,78 @@ function mapTarError(err: unknown, gzipped: boolean): TarballError {
   return new TarballError(`the tarball could not be read (${msg}); it is not installed`);
 }
 
-/** The options every reader here passes to tar. */
-const READ_OPTIONS = { strict: true, maxDecompressionRatio: Infinity } as const;
-
-function isRegularTarEntry(entry: tar.EntryData): boolean {
-  return (entry.type === "File" || entry.type === "ContiguousFile") && !entry.path.endsWith("/");
+/** Incremental O(N) case/Unicode and file-vs-directory collision tracker. */
+export function createCollisionTracker(strictUnique = false): PathCollisionTracker {
+  const files = new Map<string, string>();
+  const dirs = new Map<string, string>();
+  const trackDir = (raw: string, ownerRaw: string): [string, string] | null => {
+    const folded = foldPath(raw);
+    const existingFile = files.get(folded);
+    if (existingFile !== undefined) return [existingFile, ownerRaw];
+    const existingDir = dirs.get(folded);
+    if (strictUnique && existingDir !== undefined && existingDir !== raw) return [existingDir, raw];
+    if (existingDir === undefined) dirs.set(folded, strictUnique ? raw : ownerRaw);
+    return null;
+  };
+  return {
+    hasLeaf: (raw) => files.has(foldPath(raw)),
+    addDir(raw) {
+      const parts = raw.split("/");
+      for (let i = 1; i < parts.length; i += 1) {
+        const hit = trackDir(parts.slice(0, i).join("/"), raw);
+        if (hit !== null) return hit;
+      }
+      return trackDir(raw, raw);
+    },
+    addLeaf(raw) {
+      const folded = foldPath(raw);
+      const seen = files.get(folded);
+      if (seen !== undefined && (strictUnique || seen !== raw)) return [seen, raw];
+      const underDir = dirs.get(folded);
+      if (underDir !== undefined) return [raw, underDir];
+      const parts = raw.split("/");
+      for (let i = 1; i < parts.length; i += 1) {
+        const hit = trackDir(parts.slice(0, i).join("/"), raw);
+        if (hit !== null) return hit;
+      }
+      files.set(folded, raw);
+      return null;
+    },
+  };
 }
 
-function unpackedCapError(maxUnpackedBytes: number): TarballError {
-  return new TarballError(
-    `the tarball unpacks to more than ${Math.round(maxUnpackedBytes / 1024 / 1024)} MB; it is not installed`,
-  );
+/** Two of `paths` that a file system would take for one (case/Unicode or file-vs-dir collision). */
+export function collidingPaths(paths: Iterable<string>): [string, string] | null {
+  const tracker = createCollisionTracker(false);
+  for (const raw of paths) {
+    const hit = tracker.addLeaf(raw);
+    if (hit !== null) return hit;
+  }
+  return null;
 }
 
-function collisionError([a, b]: [string, string]): TarballError {
-  return new TarballError(
-    `the tarball's entries ${JSON.stringify(a)} and ${JSON.stringify(b)} would land on one path on some file systems; it is not installed`,
-  );
-}
-
-/**
- * How far an in-memory gzip may inflate under `maxUnpackedBytes`. The cap counts each entry's
- * header and body; the tar stream around them adds each body's padding to 512 bytes, PAX and long
- * name records, and the end blocks, which can take a package of tiny files with long names to
- * three or four times its counted size. The bound is there so a small gzip of zeros cannot
- * inflate past memory before the counting below sees a single entry; one past it is refused as
- * over the cap.
- */
 const inflateBound = (maxUnpackedBytes: number): number => 4 * maxUnpackedBytes + 1024 * 1024;
 
-/**
- * The regular files of a package tarball (gzipped or plain), by their path inside the package,
- * parsed by npm's authoritative tar reader. Enforces `maxUnpackedBytes` and `maxFiles` only
- * when explicitly passed by the caller.
- */
+function unpackedCounter(limit?: number) {
+  let total = 0;
+  return (bytes: number) => {
+    total += bytes;
+    if (limit !== undefined && total > limit) throw unpackedCapError(limit);
+  };
+}
+
+function checkFileCount(count: number, limit?: number) {
+  if (limit !== undefined && count > limit) {
+    throw new TarballError(`the tarball carries more than ${limit} files; it is not installed`);
+  }
+}
+
+/** Synchronous in-memory parser of regular files inside a package tarball (gzipped or plain). */
 export function readPackageTarball(
   archive: Uint8Array,
   { maxUnpackedBytes, maxFiles }: TarballLimits = {},
 ): Map<string, TarballFile> {
-  if (archive.byteLength === 0) {
-    throw new TarballError("the tarball is empty; it is not installed");
-  }
+  if (archive.byteLength === 0) throw new TarballError("the tarball is empty; it is not installed");
   const gzipped = archive.byteLength >= 2 && archive[0] === 0x1f && archive[1] === 0x8b;
   let plain: Uint8Array = archive;
   if (gzipped) {
@@ -155,41 +323,27 @@ export function readPackageTarball(
   }
 
   const files = new Map<string, TarballFile>();
-  let unpackedBytes = 0;
+  const charge = unpackedCounter(maxUnpackedBytes);
   let sawValidEntry = false;
   try {
     for (const entry of tar.entriesSync(plain, READ_OPTIONS)) {
       sawValidEntry = true;
-      unpackedBytes += 512;
-      if (maxUnpackedBytes !== undefined && unpackedBytes > maxUnpackedBytes) {
-        throw unpackedCapError(maxUnpackedBytes);
-      }
-      const inside = packagePath(entry.path);
+      charge(512);
+      const inside = parseArchivePath(entry.path, undefined);
       if (inside === null || !isRegularTarEntry(entry)) continue;
       const chunks: Uint8Array[] = [];
       for (const chunk of entry.body) {
-        unpackedBytes += chunk.byteLength;
-        if (maxUnpackedBytes !== undefined && unpackedBytes > maxUnpackedBytes) {
-          throw unpackedCapError(maxUnpackedBytes);
-        }
-        // A chunk is a view into the input; the file keeps a copy of its own.
+        charge(chunk.byteLength);
         chunks.push(chunk.slice());
       }
       files.set(inside, {
         data: chunks.length === 1 ? chunks[0]! : new Uint8Array(Buffer.concat(chunks)),
         executable: ((entry.mode ?? 0) & 0o111) !== 0,
       });
-      if (maxFiles !== undefined && files.size > maxFiles) {
-        throw new TarballError(
-          `the tarball carries more than ${maxFiles} files; it is not installed`,
-        );
-      }
+      checkFileCount(files.size, maxFiles);
     }
   } catch (err) {
     if (!sawValidEntry && isNoEntries(err)) {
-      // tar refuses an archive with no entries under `strict`. One of nothing but zero blocks is
-      // an empty package, which the callers report in their own words; any other has no header
-      // that checks out.
       if (!plain.some((b) => b !== 0)) return files;
       throw checksumError();
     }
@@ -201,47 +355,6 @@ export function readPackageTarball(
   return files;
 }
 
-/** tar's refusal of an archive in which it found no header at all (under `strict`). */
-function isNoEntries(err: unknown): boolean {
-  const e = err as { tarCode?: unknown; message?: unknown } | null;
-  return (
-    e?.tarCode === "TAR_BAD_ARCHIVE" &&
-    typeof e.message === "string" &&
-    /unrecognized archive format/i.test(e.message)
-  );
-}
-
-const checksumError = () =>
-  new TarballError("the tarball header checksum does not match; it is not installed");
-
-/**
- * Two of `paths` that a file system would take for one: a file that is also another file's
- * directory, or two names equal once case and Unicode normalisation are folded (macOS and
- * Windows fold one or both). Null when there are none; a path listed twice is not a pair.
- */
-export function collidingPaths(paths: Iterable<string>): [string, string] | null {
-  const fold = (p: string) => p.normalize("NFC").toLowerCase();
-  const files = new Map<string, string>();
-  const dirs = new Map<string, string>();
-  for (const raw of paths) {
-    const folded = fold(raw);
-    const seen = files.get(folded);
-    if (seen !== undefined && seen !== raw) return [seen, raw];
-    files.set(folded, raw);
-    const parts = folded.split("/");
-    for (let i = 1; i < parts.length; i += 1) {
-      const dir = parts.slice(0, i).join("/");
-      if (!dirs.has(dir)) dirs.set(dir, raw);
-    }
-  }
-  for (const [folded, raw] of files) {
-    const under = dirs.get(folded);
-    if (under !== undefined) return [raw, under];
-  }
-  return null;
-}
-
-/** Peeks the first two bytes of a tarball on disk to distinguish gzip vs plain tar and reject empty files. */
 async function probeTarballFile(filePath: string): Promise<{ gzipped: boolean; size: number }> {
   const probe = Buffer.alloc(2);
   let probeBytes = 0;
@@ -253,21 +366,20 @@ async function probeTarballFile(filePath: string): Promise<{ gzipped: boolean; s
   } finally {
     await fh.close();
   }
-  if (probeBytes === 0) {
-    throw new TarballError("the tarball is empty; it is not installed");
-  }
+  if (probeBytes === 0) throw new TarballError("the tarball is empty; it is not installed");
   return { gzipped: probeBytes >= 2 && probe[0] === 0x1f && probe[1] === 0x8b, size };
 }
 
-/** Resolves once `stream` has closed its descriptor (at once if it already has). */
-function closedOf(stream: NodeJS.EventEmitter & { readonly closed: boolean }): Promise<void> {
-  if (stream.closed) return Promise.resolve();
-  return new Promise<void>((done) => stream.once("close", () => done()));
+function waitForClose(stream: NodeJS.EventEmitter): Promise<void> {
+  return new Promise<void>((done) => stream.once("close", done));
 }
 
-/** Writes `chunk` to `ws`, waiting for `drain` when its buffer is full: backpressure on the read. */
-function writeChunk(ws: WriteStream, chunk: Uint8Array, failed: () => Error | null): Promise<void> {
-  if (ws.write(chunk)) return Promise.resolve();
+async function closeInput(stream: ReadStream) {
+  stream.destroy();
+  if (!stream.closed) await waitForClose(stream);
+}
+
+function waitForDrain(ws: WriteStream, failed: () => Error | null): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const onDrain = () => {
       ws.off("close", onClose);
@@ -282,118 +394,149 @@ function writeChunk(ws: WriteStream, chunk: Uint8Array, failed: () => Error | nu
   });
 }
 
-/**
- * Streams a gzipped or plain package tarball from disk directly into `destDir` using npm's
- * authoritative tar reader in constant O(1) memory with backpressure: the reader inflates and
- * reads only as fast as each file is written. Never buffers the archive or extracted files in
- * RAM (only captures the small package-root `package.json` text). Settles only once every file it
- * opened is closed, so a caller removing `destDir` straight after a refusal races nothing.
- */
+function classifyStrictEntry(entry: tar.EntryData): "dir" | "file" | "symlink" {
+  const entrySize = entry.size ?? 0;
+  if (entry.type === "Directory") {
+    if (entrySize !== 0) throw new TarballError("directory with non-zero size");
+    return "dir";
+  }
+  if (entry.type === "File" || entry.type === "ContiguousFile") {
+    return entry.path.endsWith("/") && entrySize === 0 ? "dir" : "file";
+  }
+  if (entry.type === "SymbolicLink") {
+    if (entrySize !== 0) throw new TarballError("symlink with non-zero size");
+    return "symlink";
+  }
+  throw new TarballError(`unsupported tar member type ${JSON.stringify(entry.type)}`);
+}
+
+/** Streams a gzipped or plain tarball from disk directly into `destDir` in O(1) memory. */
 export async function extractTarballToDirectory(
   filePath: string,
   destDir: string,
-  { maxUnpackedBytes, maxFiles }: TarballLimits = {},
+  {
+    maxUnpackedBytes,
+    maxFiles,
+    expectedTop,
+    symlinks = "ignore",
+    allowedRoots,
+    collisions: sharedCollisions,
+    requireGzip = false,
+    skipEntry,
+  }: ExtractTarballOptions = {},
 ): Promise<ExtractedTarball> {
   const { gzipped, size } = await probeTarballFile(filePath);
+  if (requireGzip && !gzipped) {
+    throw new TarballError("the tarball is not a readable gzip archive; it is not installed");
+  }
   if (!gzipped && maxUnpackedBytes !== undefined && size > maxUnpackedBytes) {
     throw unpackedCapError(maxUnpackedBytes);
   }
-  await fs.mkdir(destDir, { recursive: true });
+  const preserveLinks = symlinks === "preserve";
+  const directoryMode = preserveLinks ? 0o755 : 0o777;
+  const resolvedDest = path.resolve(destDir);
+  await fs.mkdir(resolvedDest, { recursive: true, mode: directoryMode });
 
   let sawValidEntry = false;
-  let unpackedBytes = 0;
+  const charge = unpackedCounter(maxUnpackedBytes);
   let manifestChunks: Uint8Array[] | null = null;
   let hasBindingGyp = false;
   const extractedFiles = new Set<string>();
+  const trackedSymlinks: Array<{ relPath: string; target: string }> = [];
+  const collisions = sharedCollisions ?? createCollisionTracker(preserveLinks);
   const fileStream = createReadStream(filePath);
-  // Every file this extraction opened, and the first error any of them reported. A file is
-  // ended as soon as its body is written and the next entry is read meanwhile; all of them are
-  // waited for before the result is given.
-  const opened: WriteStream[] = [];
+  const pending = new Set<WriteStream>();
   let writeError: Error | null = null;
-  const capCheck = () => {
-    if (maxUnpackedBytes !== undefined && unpackedBytes > maxUnpackedBytes) {
-      throw unpackedCapError(maxUnpackedBytes);
-    }
-  };
+  const rootLabel = expectedTop ?? "package";
 
   try {
     for await (const entry of tar.entries(fileStream, READ_OPTIONS)) {
       if (writeError !== null) throw writeError;
       sawValidEntry = true;
-      unpackedBytes += 512;
-      capCheck();
-      const inside = packagePath(entry.path);
-      if (inside === null || !isRegularTarEntry(entry)) continue;
-      extractedFiles.add(inside);
-      if (maxFiles !== undefined && extractedFiles.size > maxFiles) {
-        throw new TarballError(
-          `the tarball carries more than ${maxFiles} files; it is not installed`,
-        );
+      charge(512);
+
+      const kind: "dir" | "file" | "symlink" = preserveLinks ? classifyStrictEntry(entry) : "file";
+      const inside = parseArchivePath(entry.path, expectedTop, preserveLinks ? kind : undefined);
+      if (inside === null || (!preserveLinks && !isRegularTarEntry(entry))) continue;
+
+      if (preserveLinks && skipEntry !== undefined && (await skipEntry(inside, kind, entry))) {
+        continue;
       }
-      const collision = collidingPaths(extractedFiles);
+      if (allowedRoots !== undefined && !isAllowedInRoots(inside, kind, allowedRoots)) {
+        throw new TarballError(`path ${rootLabel}/${inside} is outside allowed roots`);
+      }
+      const collision = kind === "dir" ? collisions.addDir(inside) : collisions.addLeaf(inside);
       if (collision !== null) throw collisionError(collision);
-      const target = path.join(destDir, ...inside.split("/"));
-      if (!target.startsWith(destDir + path.sep)) {
+
+      const target = path.join(resolvedDest, ...inside.split("/"));
+      if (!target.startsWith(resolvedDest + path.sep)) {
         throw new TarballError(
           `the tarball's entry ${JSON.stringify(inside)} leaves its directory; nothing is installed`,
         );
       }
+      if (kind === "dir") {
+        await fs.mkdir(target, { recursive: true, mode: directoryMode });
+        continue;
+      }
+      if (kind === "symlink") {
+        const linkTarget = entry.linkpath ?? "";
+        validateSymlinkTarget(linkTarget, inside, rootLabel, allowedRoots);
+        await fs.mkdir(path.dirname(target), { recursive: true, mode: directoryMode });
+        await fs.symlink(linkTarget, target);
+        trackedSymlinks.push({ relPath: inside, target: linkTarget });
+        continue;
+      }
+
+      extractedFiles.add(inside);
+      checkFileCount(extractedFiles.size, maxFiles);
       if (inside === "binding.gyp") hasBindingGyp = true;
       const isManifest = inside === "package.json";
       if (isManifest) manifestChunks = [];
 
-      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.mkdir(path.dirname(target), { recursive: true, mode: directoryMode });
       const mode = ((entry.mode ?? 0) & 0o111) !== 0 ? 0o755 : 0o644;
-      const ws = createWriteStream(target, { mode });
-      opened.push(ws);
+      const ws = createWriteStream(target, preserveLinks ? { flags: "wx", mode } : { mode });
+      pending.add(ws);
+      ws.once("close", () => pending.delete(ws));
       ws.on("error", (err) => {
         writeError ??= err;
       });
       for await (const chunk of entry.body) {
-        unpackedBytes += chunk.byteLength;
-        capCheck();
-        // A chunk is a view into the input; the manifest keeps a copy of its own.
+        if (writeError !== null) throw writeError;
+        charge(chunk.byteLength);
         if (isManifest) manifestChunks?.push(chunk.slice());
-        await writeChunk(ws, chunk, () => writeError);
+        if (!ws.write(chunk)) await waitForDrain(ws, () => writeError);
       }
       ws.end();
     }
-    await Promise.all(opened.map(closedOf));
+    await Promise.all(Array.from(pending, waitForClose));
     if (writeError !== null) throw writeError;
+    if (preserveLinks) {
+      await verifyExtractedSymlinks(trackedSymlinks, resolvedDest, rootLabel, allowedRoots);
+    }
   } catch (err) {
-    for (const ws of opened) ws.destroy();
-    fileStream.destroy();
-    await Promise.all([...opened, fileStream].map(closedOf));
+    for (const ws of pending) ws.destroy();
+    await Promise.all([closeInput(fileStream), ...Array.from(pending, waitForClose)]);
     if (!sawValidEntry && isNoEntries(err)) throw checksumError();
     throw mapTarError(err, gzipped);
   }
-  fileStream.destroy();
-  await closedOf(fileStream);
+  await closeInput(fileStream);
   if (!sawValidEntry && size > 0) throw checksumError();
-  const collision = collidingPaths(extractedFiles);
-  if (collision !== null) throw collisionError(collision);
   return {
     manifestText: manifestChunks === null ? null : Buffer.concat(manifestChunks).toString("utf8"),
     hasBindingGyp,
     files: [...extractedFiles],
+    ...(preserveLinks ? { symlinks: trackedSymlinks.map((s) => s.relPath) } : {}),
   };
 }
 
-/**
- * Streams a gzipped or plain package tarball from disk using npm's authoritative tar reader in
- * constant O(1) memory to extract only the package-root `package.json` text (with the archive's
- * first path segment stripped). The bodies of other entries of any size (including
- * multi-gigabyte model/binary plugins) are skipped unread, and streaming stops as soon as
- * `package.json` is read.
- */
+/** Streams a tarball from disk in O(1) memory to extract only package-root `package.json` text. */
 export async function readTarballPackageJson(filePath: string): Promise<string | null> {
   const { gzipped } = await probeTarballFile(filePath);
   const fileStream = createReadStream(filePath);
   try {
     for await (const entry of tar.entries(fileStream, READ_OPTIONS)) {
-      const inside = packagePath(entry.path);
-      if (inside === "package.json" && isRegularTarEntry(entry)) {
+      if (parseArchivePath(entry.path, undefined) === "package.json" && isRegularTarEntry(entry)) {
         return Buffer.from(await entry.bytes()).toString("utf8");
       }
     }
@@ -401,7 +544,49 @@ export async function readTarballPackageJson(filePath: string): Promise<string |
   } catch (err) {
     throw mapTarError(err, gzipped);
   } finally {
-    fileStream.destroy();
-    await closedOf(fileStream);
+    await closeInput(fileStream);
+  }
+}
+
+/** Unpack and verify a package tarball's name/version against the request. */
+export async function extractPackage(
+  file: string,
+  dir: string,
+  expectedName: string,
+  expectedVersion: string | null,
+  options: ExtractTarballOptions = {},
+) {
+  const extracted = await extractTarballToDirectory(file, dir, options);
+  let manifest: PackageManifest | null = null;
+  try {
+    manifest =
+      extracted.manifestText === null
+        ? null
+        : (JSON.parse(extracted.manifestText) as PackageManifest);
+  } catch {
+    manifest = null;
+  }
+  if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)) {
+    throw new TarballError("the tarball carries no readable package.json; it is not installed");
+  }
+  const version = typeof manifest.version === "string" ? manifest.version : "";
+  const targetVersion = expectedVersion ?? version;
+  if (manifest.name !== expectedName || manifest.version !== targetVersion) {
+    throw new TarballError(
+      `the tarball's package.json says ${JSON.stringify(manifest.name)}@${JSON.stringify(manifest.version)}, not the ${expectedName}@${targetVersion} that was asked for; it is not installed`,
+    );
+  }
+  return { ...extracted, manifest, version };
+}
+
+/** Mark normalized npm `bin` targets executable in `stagedDir`. */
+export async function markPackageBins(
+  stagedDir: string,
+  manifest: PackageManifest,
+  files: string[],
+) {
+  for (const target of Object.values(normalizedBins(manifest, { files }))) {
+    const file = path.join(stagedDir, ...target.split("/"));
+    await fs.chmod(file, 0o755).catch(() => undefined);
   }
 }

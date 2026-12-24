@@ -1,72 +1,93 @@
 /**
- * Reconcile the program's carried store with the data root it serves.
+ * Unified Home active selection (`<root>/hmr`): one authoritative selection per Home.
  *
- * Design boundary: one server per data root, and the carried image follows
- * whatever package started last — downgrades are allowed. The image id is a
- * content hash, so it proves identity, not recency; no version ordering is
- * applied here. The same-port cold-start race is closed by starting the
- * reconciliation after listen() holds the root lock; sharing a root between
- * servers on different ports is unsupported (single-writer data breaks first).
+ * - Ordinary launch (`syncCarriedImage`): seeds an empty Home once, keeps any valid existing
+ *   selection regardless of carrier, and repairs missing files only from the same image.
+ * - Explicit activation (`activateWhileOwned` / `activateCarriedImage`): commits a staged carried
+ *   image into `<root>/hmr` while holding `<root>/server.owner`.
  */
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
-import { readHarnessMeta } from "./harness-meta.js";
 import {
-  carriedStoreComplete,
-  carriedStorePointers,
+  inspectCarriedSelection,
   layCarriedStore,
-  readCarriedStore,
+  type CarriedSource,
 } from "@prismshadow/penguin-library-machine/carried-store";
-import type { CarriedSource } from "@prismshadow/penguin-library-machine/carried-store";
+import { acquireRootOwner, type ServerLock } from "./lock.js";
 export { carriedStore as carriedBody } from "@prismshadow/penguin-library-machine/install-server";
 
 export type SyncOutcome =
   | { kind: "copied"; source: CarriedSource }
-  | { kind: "current" }
-  | { kind: "kept"; reason: "pushed" | "unreadable-record" | "unreadable-body" }
+  | { kind: "kept"; reason: "existing" }
+  | { kind: "broken"; reason: string }
   | { kind: "absent"; reason: "no-body" }
   | { kind: "failed"; detail: string };
 
-/** No record: copy. Same image: current — unless the store is broken, then repair. Older
- * image: upgrade. Push or peer: defer. */
+export type ActivateOutcome =
+  | { kind: "activated"; source: CarriedSource }
+  | { kind: "busy"; existing: ServerLock | null }
+  | { kind: "absent"; reason: "no-body" }
+  | { kind: "failed"; detail: string };
+
+const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Ordinary launch fills an empty Home or repairs its files, never switching to another release. */
 export async function syncCarriedImage(root: string, dir: string | null): Promise<SyncOutcome> {
+  const home = path.resolve(root);
+  const selection = await inspectCarriedSelection(home);
+  if (selection.kind === "broken") return selection;
+  const repair = selection.kind === "incomplete" ? selection.manifest : undefined;
+  const selected = repair?.source as Partial<CarriedSource> | undefined;
+  if (selection.kind !== "none" && selected?.channel !== "shipped-image") {
+    return { kind: "kept", reason: "existing" };
+  }
   if (dir === null || !fs.existsSync(dir)) return { kind: "absent", reason: "no-body" };
-  let source: CarriedSource;
   try {
-    ({ source } = await readCarriedStore(dir));
-  } catch {
-    return { kind: "kept", reason: "unreadable-body" };
-  }
-  const meta = await readHarnessMeta(root);
-  if (meta.kind === "broken") return { kind: "kept", reason: "unreadable-record" };
-  if (meta.kind === "meta") {
-    const marked = meta.manifest.source as Partial<CarriedSource> | undefined;
-    if (marked?.channel !== "shipped-image") return { kind: "kept", reason: "pushed" };
-    if (marked.image === source.image) {
-      // Same image as the record: usually current. But a record naming a store that lost
-      // a file (a partial copy, a pruned artifact) is not usable — laying the carried
-      // body again is what repairs it, and the immutable namespace makes that safe.
-      // The record's pointers already carry the namespace (store/carried/<image>/…), so
-      // the strip here is that whole prefix, not just `store/`. A pointer outside that
-      // namespace is a malformed record, not an empty relative path — it counts as
-      // incomplete, so laying the carried body repairs it rather than the check
-      // passing on the store directory itself.
-      const prefix = `store/carried/${source.image}/`;
-      const pointers = carriedStorePointers(meta.manifest);
-      const outside = pointers.find((value) => !value.startsWith(prefix));
-      const complete = outside
-        ? { ok: false as const, reason: `invalid carried store pointer: ${outside}` }
-        : await carriedStoreComplete(
-            path.join(root, "hmr", "store", "carried", source.image),
-            pointers.map((value) => value.slice(prefix.length)),
-          );
-      if (complete.ok) return { kind: "current" };
-    }
-  }
-  try {
-    await layCarriedStore(dir, path.join(root, "hmr"));
-    return { kind: "copied", source };
+    return {
+      kind: "copied",
+      source: await layCarriedStore(dir, path.join(home, "hmr"), { repair }),
+    };
   } catch (err) {
-    return { kind: "failed", detail: err instanceof Error ? err.message : String(err) };
+    return { kind: "failed", detail: errMsg(err) };
+  }
+}
+
+/** Commit carried image while caller already holds `<root>/server.owner`. */
+export async function activateWhileOwned(
+  root: string,
+  dir: string,
+  options?: { commitMarker?: string; activation?: string },
+): Promise<CarriedSource> {
+  const source = await layCarriedStore(dir, path.join(path.resolve(root), "hmr"), {
+    activation: options?.activation,
+  });
+  if (options?.commitMarker) {
+    await fsp.writeFile(options.commitMarker, "1\n", { flag: "wx", flush: true }).catch(() => {});
+  }
+  return source;
+}
+
+/** Explicit carried-image activation onto a stopped Home, serialized on `<root>/server.owner`. */
+export async function activateCarriedImage(
+  root: string,
+  dir: string | null,
+  options?: { commitMarker?: string; activation?: string },
+): Promise<ActivateOutcome> {
+  const home = path.resolve(root);
+  if (dir === null || !fs.existsSync(dir)) return { kind: "absent", reason: "no-body" };
+  const claim = await acquireRootOwner(home);
+  if (!claim.ok) return { kind: "busy", existing: claim.existing };
+  try {
+    const source = await activateWhileOwned(home, dir, options);
+    return { kind: "activated", source };
+  } catch (err) {
+    return { kind: "failed", detail: errMsg(err) };
+  } finally {
+    try {
+      claim.owner.release();
+    } catch {
+      // Best-effort unlock.
+    }
   }
 }

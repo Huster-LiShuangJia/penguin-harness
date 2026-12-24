@@ -33,6 +33,8 @@ export interface ListenAddress {
 }
 
 export interface PlatformFetchTarget {
+  /** HTTP-only startup Apps leave upgrade requests on the existing 1013 responder. */
+  readonly httpOnly?: boolean;
   fetch(request: Request, env: HttpBindings): Response | Promise<Response>;
 }
 
@@ -74,7 +76,10 @@ function listenOnAddress(
     tracked.add(socket);
     socket.once("close", () => tracked.delete(socket));
   });
-  answerStartingUpgrades(server, () => current() !== undefined);
+  answerStartingUpgrades(server, () => {
+    const app = current();
+    return app !== undefined && !app.httpOnly;
+  });
   return server;
 }
 

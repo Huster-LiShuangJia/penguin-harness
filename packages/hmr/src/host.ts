@@ -196,6 +196,7 @@ export class HmrHost<Api extends Park = Park> {
   constructor(
     private readonly root: string,
     private readonly packaged: PlatformBundle,
+    private readonly admitRestore?: (instance: Instance<Api>) => string | null,
   ) {
     this.current = packaged;
     this.hmrDir = path.join(root, "hmr");
@@ -301,9 +302,11 @@ export class HmrHost<Api extends Park = Park> {
       );
       return;
     }
-    if (manifest.platform === undefined && manifest.web === undefined) {
-      return; // nothing committed yet
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+      this.warn("harness.json is not an object; booting the packaged platform");
+      return;
     }
+    if (Object.keys(manifest).length === 0) return;
     try {
       if (manifest.platform === undefined) {
         throw new Error("harness.json has no `platform` entry");
@@ -345,13 +348,22 @@ export class HmrHost<Api extends Park = Park> {
         initialDoc(bundle.iface, bundle.context),
         this.resources,
       )) as Instance<Api>;
+      try {
+        const refusal = this.admitRestore?.(instance);
+        if (refusal) throw new Error(refusal);
+      } catch (err) {
+        instance.dispose();
+        await (instance.api as { drained?: () => Promise<void> | undefined }).drained?.();
+        throw err;
+      }
       this.instance = instance;
       this.current = bundle;
       this.webMem = webMem;
     } catch (err) {
+      this.publishAssets(null);
       this.warn(
         `persisted version failed to restore (platform+cli+web are committed as one unit); ` +
-          `using the packaged default: ${errMsg(err)}`,
+          `using the packaged default without changing harness.json: ${errMsg(err)}`,
       );
     }
   }
@@ -728,12 +740,28 @@ export class HmrHost<Api extends Park = Park> {
 
   /** Writes and atomically replaces harness.json (the single commit point for a whole version). */
   private async commitManifest(next: () => Manifest): Promise<void> {
+    let installActivation: Manifest["installActivation"];
+    try {
+      const raw = await fsp.readFile(this.manifestPath, "utf8");
+      const act = (JSON.parse(raw) as Manifest | null)?.installActivation;
+      if (
+        act &&
+        typeof act.image === "string" &&
+        act.image &&
+        typeof act.id === "string" &&
+        act.id
+      ) {
+        installActivation = { image: act.image, id: act.id };
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" && !(err instanceof SyntaxError)) {
+        throw err;
+      }
+    }
     await fsp.mkdir(this.hmrDir, { recursive: true });
-    const manifest = next();
+    const manifest: Manifest = installActivation ? { ...next(), installActivation } : next();
     const tmp = `${this.manifestPath}.${process.pid}.tmp`;
-    await fsp.writeFile(tmp, JSON.stringify(manifest, null, 2));
-    // Atomic within the same directory/filesystem (libuv maps this to
-    // MoveFileEx REPLACE_EXISTING on Windows, rename(2) on POSIX).
+    await fsp.writeFile(tmp, JSON.stringify(manifest, null, 2), { flush: true });
     await fsp.rename(tmp, this.manifestPath);
     await this.pruneStore(manifest);
   }
