@@ -183,10 +183,13 @@
     "@prismshadow/penguin-theme-pack": "workspace:*",
     "@prismshadow/penguin-ui": "workspace:*",
     "@types/mdast": "^4.0.4",
+    "@types/semver": "^7.8.0",
     "@types/which": "^3.0.4",
     "@types/ws": "^8.18.1",
     "@vitest/coverage-v8": "4.1.12",
+    "es-module-lexer": "^2.3.2",
     "isomorphic-git": "^1.44.0",
+    "semver": "^7.8.6",
     "tsup": "^8.3.0",
     "tsx": "^4.20.0",
     "vitest": "^4.1.12"

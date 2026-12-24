@@ -13,4 +13,6 @@
 
 要切换版本，先停止目标 Home 的 Server，再运行对应平台的 `install.sh --manifest <path|url> --registry <url>`。安装器使用校验过的 runtime 自带的 Node，无需系统预装 Node。它先检查暂存文件，再提交 `hmr/harness.json`。安装中断后，只有确认尚未提交才会回滚；无法确定时保留备份和日志。
 
+在空的安装目录和空 Home 下首次安装时，加上 `--start`，Server 会先启动本机 Onboarding，再继续下载其余包。打开终端打印的链接可以查看进度、重试失败的下载。安装完成后，同一个 Server 会在原端口提供所选应用。不加 `--start` 只安装，不启动 Server。
+
 安装器直接读取 `npm pack` 生成的 library 包。Host 只列出所需的 library，不再内嵌第二份文件。普通插件安装仍检查整个包。

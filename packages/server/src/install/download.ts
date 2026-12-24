@@ -119,6 +119,7 @@ export async function ensureVerifiedBlob(
   entry: ManifestEntry,
   registry: string,
   cacheDir: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   const file = path.join(cacheDir, `sha512-${entry.blobKey}.tgz`);
   const cached = await lstatOrNull(file);
@@ -127,7 +128,7 @@ export async function ensureVerifiedBlob(
     file,
     async (writer) => {
       const url = new URL(`${registry}/blob/v1/sha512:${entry.blobKey}`);
-      const res = await fetchRelease(url);
+      const res = await fetchRelease(url, signal);
       const hash = createHash("sha512");
       for await (const chunk of res.body!) {
         hash.update(chunk);

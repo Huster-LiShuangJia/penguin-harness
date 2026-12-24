@@ -9,6 +9,54 @@
  */
 export const SERVER_RESTART_EXIT_CODE = 75;
 
+/** What the supervisor does when its child exits (pure; exported for unit tests). */
+export function supervisorDecision(
+  exit: { code: number | null; signal: NodeJS.Signals | null },
+  stopping: boolean,
+): { action: "respawn" } | { action: "exit"; code: number } {
+  // The restart code is the child's own request to be relaunched; a signal-terminated
+  // child reports no code and is simply gone. Once the supervisor itself was told to stop,
+  // nothing is relaunched, whatever the child's last word.
+  if (!stopping && exit.code === SERVER_RESTART_EXIT_CODE) return { action: "respawn" };
+  return { action: "exit", code: exit.code ?? (exit.signal !== null ? 1 : 0) };
+}
+
+/**
+ * Runs the service as a child of this process and keeps it running across restart
+ * requests. Returns once the first child is spawned; the process then lives as long as
+ * the child does (the handle keeps the event loop alive) and takes its exit code.
+ */
+export function superviseServer(
+  start: (restarting: boolean) => import("node:child_process").ChildProcess,
+): void {
+  let stopping = false;
+  let child: ReturnType<typeof start>;
+  const spawnChild = (restarting: boolean): void => {
+    child = start(restarting);
+    child.on("exit", (code, signal) => {
+      const decision = supervisorDecision({ code, signal }, stopping);
+      if (decision.action === "respawn") {
+        spawnChild(true);
+        return;
+      }
+      process.exitCode = decision.code;
+    });
+  };
+  // A signal aimed at the supervisor alone (`kill <pid>`) must reach the service; one from
+  // the terminal already reached both, and the child's shutdown is idempotent. Windows has
+  // no signal to forward — the console delivers Ctrl+C to every process attached to it —
+  // and kill() there is a hard TerminateProcess that would cut a shutdown short.
+  if (process.platform !== "win32") {
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      process.on(signal, () => {
+        stopping = true;
+        child.kill(signal);
+      });
+    }
+  }
+  spawnChild(false);
+}
+
 /** The `abortCode` an AbortSignal's reason carries when a graceful server shutdown stopped the run. */
 const SERVER_SHUTDOWN = "server_shutdown";
 

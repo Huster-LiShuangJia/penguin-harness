@@ -86,6 +86,19 @@ export async function syncCarriedImage(root: string, dir: string | null): Promis
   }
 }
 
+/** The caller holds server.owner. The Home receipt, not the backup marker, commits the choice. */
+export async function activateWhileOwned(
+  root: string,
+  dir: string,
+  options: { commitMarker?: string; activation?: string; dryRun?: boolean },
+) {
+  const source = await layCarriedStore(dir, path.join(root, "hmr"), options);
+  if (!options.dryRun && options.commitMarker) {
+    await fsp.writeFile(options.commitMarker, "1\n", { flag: "wx", flush: true }).catch(() => {});
+  }
+  return source;
+}
+
 async function runCarriedActivation(
   root: string,
   dir: string | null,
@@ -127,13 +140,7 @@ async function runCarriedActivation(
       const lockedSafe = await assertSafeHomePaths(normalizedRoot, true);
       if (!lockedSafe.ok) return { kind: "broken", reason: lockedSafe.reason };
     }
-    const source = await layCarriedStore(resolvedDir, path.join(normalizedRoot, "hmr"), {
-      ...(options?.activation ? { activation: options.activation } : {}),
-      ...(dryRun ? { dryRun: true } : {}),
-    });
-    if (!dryRun && options?.commitMarker) {
-      await fsp.writeFile(options.commitMarker, "1\n", { flag: "wx", flush: true }).catch(() => {});
-    }
+    const source = await activateWhileOwned(normalizedRoot, resolvedDir, { ...options, dryRun });
     return { kind: "activated", source };
   } catch (err) {
     return err instanceof CarriedStoreInvalidError
@@ -170,13 +177,6 @@ async function verifyCommittedCarriedImage(
   const harnessSafe = await assertNoSymlinkChain(normalizedRoot, ["hmr", "harness.json"], "file");
   if (!harnessSafe.ok) return { kind: "broken", reason: harnessSafe.reason };
 
-  let expected: CarriedSource;
-  try {
-    ({ source: expected } = await readCarriedStore(path.resolve(dir)));
-  } catch (err) {
-    return { kind: "broken", reason: `installed carried store could not be read: ${errMsg(err)}` };
-  }
-
   const hmrDir = path.join(normalizedRoot, "hmr");
   const file = path.join(hmrDir, "harness.json");
   let parsed: unknown;
@@ -196,14 +196,18 @@ async function verifyCommittedCarriedImage(
   // symlinked selection does not turn a pre-rename failure into indeterminate.
   const manifest = parsed as Manifest;
   const receipt = manifest.installActivation as { image?: unknown; id?: unknown } | undefined;
-  if (
-    typeof receipt !== "object" ||
-    receipt === null ||
-    receipt.image !== expected.image ||
-    receipt.id !== expectedActivation
-  ) {
+  if (typeof receipt !== "object" || receipt === null || receipt.id !== expectedActivation) {
     return { kind: "uncommitted" };
   }
+
+  let expected: CarriedSource;
+  try {
+    ({ source: expected } = await readCarriedStore(path.resolve(dir)));
+  } catch (err) {
+    return { kind: "broken", reason: `installed carried store could not be read: ${errMsg(err)}` };
+  }
+
+  if (receipt.image !== expected.image) return { kind: "uncommitted" };
 
   const marked = manifest.source as Partial<CarriedSource> | undefined;
   if (marked?.channel === "shipped-image") {
@@ -236,11 +240,27 @@ export async function runCarriedImageCli(argv: readonly string[]): Promise<numbe
       );
       return 1;
     }
-    const verified = await verifyCommittedCarriedImage(rawRoot, rawDir, arg3);
-    if (verified.kind === "committed") return 0;
-    if (verified.kind === "uncommitted") return CLI_EXIT_UNCOMMITTED;
-    console.error(`error: ${verified.reason}`);
-    return 1;
+    // The installer may have died while its Server still owns the pending commit.
+    // Only a stopped Home can tell us that the program is safe to roll back.
+    const safe = await assertSafeHomePaths(rawRoot, true);
+    if (!safe.ok) {
+      console.error("error: " + safe.reason);
+      return 1;
+    }
+    const claim = await acquireRootOwner(rawRoot);
+    if (!claim.ok) {
+      console.error("error: Home is still in use. Stop its server before retrying installation.");
+      return 1;
+    }
+    try {
+      const verified = await verifyCommittedCarriedImage(rawRoot, rawDir, arg3);
+      if (verified.kind === "committed") return 0;
+      if (verified.kind === "uncommitted") return CLI_EXIT_UNCOMMITTED;
+      console.error("error: " + verified.reason);
+      return 1;
+    } finally {
+      claim.owner.release();
+    }
   }
 
   const okActivate =

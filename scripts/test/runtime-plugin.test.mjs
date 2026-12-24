@@ -10,7 +10,7 @@ import { it } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import * as tar from "tar";
-import { parseManifest, SUPPORTED_TARGETS } from "../../packages/cli/src/install/manifest.ts";
+import { parseManifest, SUPPORTED_TARGETS } from "../../packages/server/src/install/manifest.ts";
 import { packArchive } from "../asset-archives.mjs";
 import { composeManifest } from "../pack-harness-release.mjs";
 import { packInstaller } from "../pack-installer.mjs";
@@ -111,9 +111,8 @@ it("installs a pinned release", { skip }, async (t) => {
     }),
   });
   const program = {
-    "penguin/bin/penguin": "#!/bin/sh\nprintf 'v1.2.3\\n'\n",
     "penguin/lib/package.json": JSON.stringify({ name: "penguin-host", version }),
-    "penguin/lib/dist/penguin.js": "export {};\n",
+    "penguin/lib/node_modules/@prismshadow/penguin-server/dist/index.js": "export {};\n",
     "penguin/package-manifest.json": JSON.stringify({ schemaVersion: 1, target: "linux-x64" }),
   };
   const serverPkg = await archive("host", host, program);
@@ -162,7 +161,7 @@ it("installs a pinned release", { skip }, async (t) => {
     });
   const missing = (...names) => assert.rejects(fs.lstat(p(...names)), { code: "ENOENT" });
 
-  await t.test("a warm install reuses the CLI cache, not the previous stage", async () => {
+  await t.test("a warm install reuses the verified cache, not the previous stage", async () => {
     const { stdout } = await run(
       process.execPath,
       [installerPath, release, url, p("cli"), p("cache"), version, node.integrity],
@@ -188,7 +187,7 @@ it("installs a pinned release", { skip }, async (t) => {
     await assert.rejects(stage(release, "empty", "alias"), /physically disjoint/);
   });
 
-  await t.test("a rejected main leaves both the working installation and Home intact", async () => {
+  await t.test("a Server without the CLI installs and survives a rejected main", async () => {
     await install(release, "working");
     const identity = p("working/lib/.install-identity.json");
     const before = await fs.readFile(identity, "utf8");

@@ -21,7 +21,7 @@
 #   --manifest <path|url>     install or update from a pinned release manifest.json (requires --registry; packed POSIX installer)
 #   --registry <url>          content-addressed blob registry base URL (HTTPS, or loopback HTTP fixture)
 #   PENGUIN_HOME=<dir>        data root activated by --manifest (default ~/.penguin/data)
-#   --start                   start the installed `bin/penguin server` after a successful install
+#   --start                   launch Server (a fresh manifest install first serves Onboarding)
 #
 # Each Release attaches exactly one artifact per target: penguin-<target>.tar.gz, a shallow
 # installer bundle holding this script, the program payload (payload.tar.gz) and the payload's
@@ -376,6 +376,9 @@ is_pristine_empty_home() {
   if [ -d "$1" ]; then
     [ -x "$1" ] && [ -r "$1" ] || return 1
     for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+      if [ "${2:-}" = onboarding ] && [ -f "$entry" ] && [ ! -L "$entry" ]; then
+        case "${entry##*/}" in server.owner | server.lock) continue ;; esac
+      fi
       [ ! -e "$entry" ] && [ ! -L "$entry" ] || return 1
     done
     return 0
@@ -518,10 +521,10 @@ lock_owner_alive() {
   esac
   # kill -0 answers "not permitted" for another user's live process, which ps still lists.
   kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1 || return 1
-  # After a restart the pid may belong to an unrelated program; an installer runs in a shell.
+  # A manifest first launch execs the verified Node as the installer supervisor.
   loa_command="$(ps -p "$1" -o comm= 2>/dev/null | sed 's/^ *//; s/ *$//')"
   case "${loa_command##*/}" in
-    '' | *sh | busybox) return 0 ;;
+    '' | *sh | busybox | node) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -798,17 +801,6 @@ download_pinned() {
   esac
 }
 
-# Manifest-mode --version contract: exact X, vX, or vX-g<hex> against the host row pin.
-cli_version_matches_host_pin() {
-  case "$1" in
-    "$2" | "v$2") return 0 ;;
-    "v$2-g"*)
-      case "${1#"v$2-g"}" in '' | *[!0-9a-fA-F]*) return 1 ;; esac
-      ;;
-    *) return 1 ;;
-  esac
-}
-
 # Copies sibling installer.mjs (or fetches optional pinned HTTPS URL) into $TMP and verifies SHA-512.
 stage_verified_installer() {
   for svi_hash in "$PINNED_INSTALLER_SHA512" "$PINNED_RUNTIME_SHA512"; do
@@ -831,6 +823,14 @@ stage_verified_installer() {
   fi
   file_matches_sha512 "$VERIFIED_INSTALLER" "$PINNED_INSTALLER_SHA512" \
     || fail "SHA-512 checksum mismatch for installer.mjs."
+}
+
+fresh_local_install() {
+  # A listener bound only to a remote address cannot serve local Onboarding.
+  case "${HOST:-127.0.0.1}" in localhost | 127.0.0.1 | ::1 | 0.0.0.0 | ::) ;; *) return 1 ;; esac
+  for d in bin lib web node; do
+    [ ! -e "$INSTALL_DIR/$d" ] && [ ! -L "$INSTALL_DIR/$d" ] || return 1
+  done
 }
 
 stage_from_manifest() {
@@ -857,6 +857,14 @@ stage_from_manifest() {
   tar -xOzf "$runtime" package/bin/node > "$TMP/node" || fail "cannot extract runtime"
   chmod 700 "$TMP/node"
 
+  if [ "$START_SERVER" -eq 1 ] && is_pristine_empty_home "$TARGET_HOME" onboarding && fresh_local_install; then
+    link=""
+    [ "$MODIFY_PATH" -eq 0 ] || link="$BIN_DIR/penguin"
+    exec "$TMP/node" "$VERIFIED_INSTALLER" \
+      "$MANIFEST_SPEC" "$REGISTRY_BASE" "$TMP/stage" "$BLOB_CACHE_DIR" \
+      "$PINNED_RUNTIME_VERSION" "$PINNED_RUNTIME_INTEGRITY" \
+      --start "$INSTALL_DIR" "$TARGET_HOME" "$LOCK_KIND" "$link"
+  fi
   echo "Staging PenguinHarness from pinned manifest ..."
   MANIFEST_HOST_VERSION="$("$TMP/node" "$VERIFIED_INSTALLER" \
     "$MANIFEST_SPEC" "$REGISTRY_BASE" "$TMP/stage" "$BLOB_CACHE_DIR" \
@@ -1442,23 +1450,18 @@ done
 fi
 OLD_DIR="$INSTALL_DIR/.old.$$"
 rm -rf "$OLD_DIR"
-[ -x "$STAGING/bin/penguin" ] || fail "unexpected archive layout: bin/penguin missing."
-
-# The launcher resolves lib/, web/ and node/ relative to itself, so staging is a faithful
-# preflight that catches macOS execution policy and runtime/package failures before replacement.
+# The pinned installer already verified the Server host pin. Never execute the CLI
+# as a manifest preflight; that would load a different application.
 echo "Installing ..."
-if candidate_version="$("$STAGING/bin/penguin" --version)"; then
-  [ -n "$candidate_version" ] || fail "candidate PenguinHarness returned an empty version."
-  if [ "$MANIFEST_MODE" -eq 1 ]; then
-    cli_version_matches_host_pin "$candidate_version" "$MANIFEST_HOST_VERSION" \
-      || fail "candidate PenguinHarness version ($candidate_version) does not match manifest host pin ($MANIFEST_HOST_VERSION)."
+if [ "$MANIFEST_MODE" -eq 0 ]; then
+  [ -x "$STAGING/bin/penguin" ] || fail "unexpected archive layout: bin/penguin missing."
+  if candidate_version="$("$STAGING/bin/penguin" --version)"; then
+    [ -n "$candidate_version" ] || fail "candidate PenguinHarness returned an empty version."
+  else
+    candidate_status=$?
+    fail "candidate PenguinHarness failed to run (exit status $candidate_status). See the error above."
   fi
 else
-  candidate_status=$?
-  fail "candidate PenguinHarness failed to run (exit status $candidate_status). See the error above."
-fi
-
-if [ "$MANIFEST_MODE" -eq 1 ]; then
   if [ -L "$STAGING/lib/dist" ] || { [ -e "$STAGING/lib/dist" ] && [ ! -d "$STAGING/lib/dist" ]; }; then
     fail "staged lib/dist must be a directory"
   fi
@@ -1519,19 +1522,17 @@ for d in bin lib web node; do
     fi
   fi
 done
-[ -x "$INSTALL_DIR/bin/penguin" ] || fail "install incomplete: $INSTALL_DIR/bin/penguin missing."
-
-# Verify again from the final path before deleting the backup. Keep stderr visible so platform
-# policy, permission and runtime errors are not disguised as an "unknown" version.
-if installed_version="$("$INSTALL_DIR/bin/penguin" --version)"; then
-  [ -n "$installed_version" ] || fail "installed PenguinHarness returned an empty version."
-  if [ "$MANIFEST_MODE" -eq 1 ]; then
-    cli_version_matches_host_pin "$installed_version" "$MANIFEST_HOST_VERSION" \
-      || fail "installed PenguinHarness version ($installed_version) does not match manifest host pin ($MANIFEST_HOST_VERSION); the previous installation will be restored."
-  fi
+if [ "$MANIFEST_MODE" -eq 1 ]; then
+  "$INSTALL_DIR/node/bin/node" --check "$INSTALL_DIR/lib/dist/server.js" || fail "Invalid installed Server."
+  installed_version="$MANIFEST_HOST_VERSION"
 else
-  version_status=$?
-  fail "installed PenguinHarness failed to run (exit status $version_status); the previous installation will be restored. See the error above."
+  [ -x "$INSTALL_DIR/bin/penguin" ] || fail "install incomplete: $INSTALL_DIR/bin/penguin missing."
+  if installed_version="$("$INSTALL_DIR/bin/penguin" --version)"; then
+    [ -n "$installed_version" ] || fail "installed PenguinHarness returned an empty version."
+  else
+    version_status=$?
+    fail "installed PenguinHarness failed to run (exit status $version_status); the previous installation will be restored. See the error above."
+  fi
 fi
 
 if [ "$ACTIVATE_HOME" -eq 1 ]; then
@@ -1584,7 +1585,7 @@ fi
 #     installation that took it would hand its program to whoever types `penguin`. ---
 PATH_MISSING=0
 PENGUIN_COMMAND="penguin"
-if [ "$MODIFY_PATH" -eq 1 ]; then
+if [ "$MODIFY_PATH" -eq 1 ] && [ -x "$INSTALL_DIR/bin/penguin" ]; then
   mkdir -p "$BIN_DIR"
   ln -sf "$INSTALL_DIR/bin/penguin" "$BIN_DIR/penguin"
   case ":$PATH:" in
@@ -1608,22 +1609,29 @@ if [ "$PATH_MISSING" -eq 1 ]; then
   esac
 fi
 echo ""
-echo "Get started:"
-echo "  $PENGUIN_COMMAND --help    # all commands"
-echo "  $PENGUIN_COMMAND web       # start the Web UI at http://127.0.0.1:7364 (a first-login link is printed on first start)"
-echo "  $PENGUIN_COMMAND server    # headless server (PORT / HOST to override)"
+if [ -x "$INSTALL_DIR/bin/penguin" ]; then
+  echo "Get started:"
+  echo "  $PENGUIN_COMMAND --help    # all commands"
+  echo "  $PENGUIN_COMMAND web       # start the Web UI at http://127.0.0.1:7364 (a first-login link is printed on first start)"
+  echo "  $PENGUIN_COMMAND server    # headless server (PORT / HOST to override)"
+else
+  echo "Start with: $INSTALL_DIR/node/bin/node $INSTALL_DIR/lib/dist/server.js"
+fi
 
 if [ "$START_SERVER" -eq 1 ]; then
   echo ""
   echo "Starting PenguinHarness server ..."
+  if [ "$MANIFEST_MODE" -eq 1 ]; then
+    export PENGUIN_HOME="$TARGET_HOME"
+    exec "$INSTALL_DIR/node/bin/node" "$VERIFIED_INSTALLER" --serve "$INSTALL_DIR" "$LOCK_KIND"
+  fi
   trap - EXIT HUP INT TERM
-  [ -z "$TMP" ] || rm -rf "$TMP"
-  TMP=""
   if [ "$LOCK_KIND" = "flock" ]; then
     exec 9>&-
   elif [ "$LOCK_KIND" = "dir" ]; then
     rm -rf "$LOCK_DIR"
   fi
   LOCK_KIND=""
+  [ -z "$TMP" ] || rm -rf "$TMP"
   exec "$INSTALL_DIR/bin/penguin" server
 fi

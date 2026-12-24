@@ -90,13 +90,21 @@ class PenguinProduct {
     installGlobalProxyDispatcher();
     this.config = resolveServerConfig();
     this.config.port = this.server.port;
-    this.reportListening();
-
     try {
+      const firstLaunch = process.argv[2] === "--onboarding";
+      if (firstLaunch) {
+        const { onboard } = await import("./onboarding.js");
+        if (this.signals.isShuttingDown()) return;
+        const activate = await onboard(this.server, this.getHost(), this.config.root, this.signals);
+        if (this.signals.isShuttingDown()) return;
+        // Drain the bounded Home commit on shutdown, never the wait for a download or a person.
+        await this.runTracked(activate);
+      }
       if (this.signals.isShuttingDown()) return;
+      this.reportListening();
       await this.migrateDataRoot();
       if (this.signals.isShuttingDown()) return;
-      await this.syncCarriedImage();
+      if (!firstLaunch) await this.syncCarriedImage();
       if (this.signals.isShuttingDown()) return;
       await this.startPlatform();
       if (this.signals.isShuttingDown()) return;
@@ -128,11 +136,14 @@ class PenguinProduct {
     if (this.signals.isShuttingDown()) throw SHUTTING_DOWN;
   }
 
-  private async startPlatform(): Promise<void> {
-    const host = new HmrHost<PlatformApi>(this.config.root, packagedPlatform, ({ api }) =>
+  private getHost(): ServerHmrHost {
+    return (this.host ??= new HmrHost<PlatformApi>(this.config.root, packagedPlatform, ({ api }) =>
       api.business?.() ? null : "the restored platform did not provide a server application",
-    );
-    this.host = host;
+    ));
+  }
+
+  private async startPlatform(): Promise<void> {
+    const host = this.getHost();
     try {
       await this.runTracked(async () => {
         await hmrMain(
@@ -228,7 +239,6 @@ class PenguinProduct {
 
   private async loadPlugins(host: ServerHmrHost): Promise<void> {
     this.progress.step("load-plugins");
-    this.host = host;
     ensurePluginPlatformPorts();
     this.plugins = await loadPluginHost(host.resources, this.config.root);
   }

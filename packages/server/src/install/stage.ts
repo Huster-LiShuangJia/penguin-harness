@@ -44,7 +44,9 @@ const PLUGINS_NM_DIR = `${PLUGINS_DIR}/node_modules`;
 const CARRIED_HMR_DIR = "lib/dist/hmr";
 const PACKAGE_MANIFEST = "package-manifest.json";
 const RUNTIME_REQUIRED_FILES = ["bin/node", "package.json"] as const;
-const HOST_REQUIRED_FILES = ["bin/penguin", "lib/package.json", "lib/dist/penguin.js"] as const;
+export const SERVER_DIST = "lib/node_modules/@prismshadow/penguin-server/dist";
+export const SERVER_ENTRY = "lib/dist/server.js";
+const HOST_REQUIRED_FILES = ["lib/package.json", SERVER_DIST + "/index.js"] as const;
 const LAYOUT_ROOTS: Record<"host" | "web" | "asset", readonly string[]> = {
   host: ["bin", "lib"],
   web: ["web"],
@@ -311,21 +313,8 @@ async function selectMain(penguinRoot: string, manifest: Manifest, bytes: Buffer
   await fsp.writeFile(harnessPath, `${JSON.stringify(nextHarness, null, 2)}\n`, { mode: 0o644 });
 }
 
-async function verifyStagedIdentities(penguinRoot: string, manifest: Manifest): Promise<void> {
-  const libPkg = await readStagedJsonObject(
-    path.join(penguinRoot, "lib", "package.json"),
-    "penguin/lib/package.json",
-  );
-  if (libPkg.version !== manifest.host.version) {
-    throw new Error(
-      `staged host version mismatch: manifest host row pins ${manifest.host.version}, penguin/lib/package.json has ${JSON.stringify(libPkg.version)}`,
-    );
-  }
-  await pinDeployedLibraries(penguinRoot, manifest);
-}
-
-/** Download only verified blobs, then assemble one disposable candidate for the existing installer. */
-export async function stageRelease(
+/** Verify the two packages needed to bind a Server. Keep one collision tracker for the entire release. */
+export async function prepareHost(
   spec: string,
   registryBase: string,
   stageDir: string,
@@ -359,22 +348,20 @@ export async function stageRelease(
     await fsp.mkdir(path.dirname(stage), { recursive: true });
     await fsp.mkdir(stage, { mode: 0o755 });
   }
-  let created = false;
+  const discard = async () => {
+    await fsp.rm(root, { recursive: true, force: true });
+    if (!existing) await fsp.rmdir(stage).catch(() => {});
+  };
+  await fsp.mkdir(root, { mode: 0o755 });
   try {
-    await assertPhysicallyDisjoint(stage, cache);
-    if ((await fsp.readdir(stage)).length)
-      throw new Error("STAGE_DIR must be an empty directory: " + stage);
-    await fsp.mkdir(root, { mode: 0o755 });
-    created = true;
     const paths = createCollisionTracker(true);
     const regularOnly = new Set<string>(HOST_REQUIRED_FILES);
-    let main: Buffer | undefined;
-    for (const item of [release.runtime, ...release.nonRuntime]) {
-      const file = await ensureVerifiedBlob(item, registry, cache);
+    const download = (item: ManifestEntry, signal?: AbortSignal) =>
+      ensureVerifiedBlob(item, registry, cache, signal);
+    async function unpack(item: ManifestEntry, root: string, file: string) {
       const { role, name, version } = item;
       if (role === "runtime" || role === "library" || role === "plugin") {
-        const entry = await placePackage(root, item, file, paths, name === release.main);
-        if (entry) main = entry;
+        return placePackage(root, item, file, paths, name === release.main);
       } else {
         const layout = await extractTarballToDirectory(file, root, {
           expectedTop: "penguin",
@@ -385,34 +372,73 @@ export async function stageRelease(
           regularOnly,
           skipEntry: layoutMetadata(target, `${name}@${version}`),
         });
-        if (role === "host") requireFiles(name, "penguin", layout.files, HOST_REQUIRED_FILES);
+        if (role === "host") {
+          requireFiles(name, "penguin", layout.files, HOST_REQUIRED_FILES);
+          const pkg = await readStagedJsonObject(
+            path.join(root, "lib/package.json"),
+            "lib/package.json",
+          );
+          if (pkg.version !== version)
+            throw new Error("staged host version mismatch: expected " + version);
+        }
       }
     }
-    for (const dir of ["bin", "lib", "node", "web"])
-      await assertStagedPath(path.join(root, dir), "dir", dir);
-    for (const file of ["bin/penguin", "node/bin/node"])
-      await assertStagedPath(path.join(root, file), "exec", file);
-    await finalizeDeployedPlugins(root, release, paths);
-    await verifyStagedIdentities(root, release);
-    if (release.main !== release.host.name) {
-      if (!main) throw new Error("missing manifest main " + release.main);
-      await selectMain(root, release, main);
-    }
-    await fsp.writeFile(
-      path.join(root, "lib", ".install-identity.json"),
-      JSON.stringify(residentStampForManifest(release)) + "\n",
-      { mode: 0o644, flag: "wx" },
+    await unpack(release.runtime, root, await download(release.runtime));
+    await assertStagedPath(path.join(root, "node/bin/node"), "exec", "node/bin/node");
+    await unpack(release.host, root, await download(release.host));
+    // The running program is the anchor for installed plugins, native assets and the
+    // carried image. Give the real Server entry that location, just like the CLI.
+    if (paths.addLeaf(SERVER_ENTRY)) throw new Error("tarball collision: " + SERVER_ENTRY);
+    await fsp.mkdir(path.join(root, "lib/dist"), { recursive: true });
+    await fsp.symlink(
+      path.posix.relative("lib/dist", SERVER_DIST + "/index.js"),
+      path.join(root, SERVER_ENTRY),
     );
+    const remaining = release.nonRuntime.filter((p) => p !== release.host);
+    async function complete(
+      root: string,
+      get: (item: ManifestEntry, done: number) => Promise<string> = (item) => download(item),
+    ) {
+      let main: Buffer | undefined;
+      for (const [i, item] of remaining.entries()) {
+        const entry = await unpack(item, root, await get(item, i + 2));
+        if (entry) main = entry;
+      }
+      for (const dir of ["lib", "node", "web"])
+        await assertStagedPath(path.join(root, dir), "dir", dir);
+      await finalizeDeployedPlugins(root, release, paths);
+      await pinDeployedLibraries(root, release);
+      if (release.main !== release.host.name) {
+        if (!main) throw new Error("missing manifest main " + release.main);
+        await selectMain(root, release, main);
+      }
+      await fsp.writeFile(
+        path.join(root, "lib", ".install-identity.json"),
+        JSON.stringify(residentStampForManifest(release)) + "\n",
+        { mode: 0o644, flag: "wx" },
+      );
+    }
+    return { release, root, download, complete, discard };
+  } catch (error) {
+    await discard();
+    throw error;
+  }
+}
+
+/** An unattended install stages everything before the usual stopped-Home swap. */
+export async function stageRelease(...args: Parameters<typeof prepareHost>) {
+  const { release, root, complete, discard } = await prepareHost(...args);
+  try {
+    await complete(root);
     return {
       version: release.version,
-      target,
+      target: release.target,
       main: release.main,
       hostVersion: release.host.version,
       penguinDir: root,
     };
   } catch (error) {
-    if (created) await fsp.rm(root, { recursive: true, force: true }).catch(() => {});
-    if (!existing) await fsp.rmdir(stage).catch(() => {});
+    await discard();
     throw error;
   }
 }

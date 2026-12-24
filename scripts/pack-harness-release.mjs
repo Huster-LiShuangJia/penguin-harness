@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readRelease, ROLES, sha512Digest } from "../packages/cli/src/install/manifest.ts";
+import { readRelease, ROLES, sha512Digest } from "../packages/server/src/install/manifest.ts";
 
 const USAGE = "usage: node scripts/pack-harness-release.mjs RELEASE.json INDEX.json OUT_DIR";
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);

@@ -13,4 +13,6 @@ If the selected release cannot start, the server warns and uses the packaged app
 
 To switch a stopped Home, use the target-specific `install.sh --manifest <path|url> --registry <url>`. It uses the verified runtime's Node and needs no system Node. The installer checks the staged files before committing `hmr/harness.json`. After an interruption, it rolls back only if the switch did not commit. If the outcome is unknown, it keeps the backup and journal.
 
+On a fresh installation with an empty Home, adding `--start` makes Onboarding available on the local Server before the remaining packages arrive. Use the link printed in the terminal to follow progress or retry a failed download. The same Server then serves the selected application on that port. Without `--start`, installation finishes without starting a Server.
+
 The installer reads library packages directly from `npm pack`. The host lists each required library once, without embedding its files. An ordinary plugin install still checks the whole package.
