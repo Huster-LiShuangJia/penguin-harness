@@ -174,7 +174,7 @@ export function resolveConfinedFile(
 /**
  * Resolves a package directory's root code entry (`packageEntry(dir)`) and confines it with
  * {@link resolveConfinedFile}. Shared by `library/plugin` (`vet.ts`, `loader.ts`) and
- * `library/bootstrap` (`tarball.ts`).
+ * the release installer (`entry.ts`).
  */
 export function resolveConfinedPackageEntry(
   dir: string,

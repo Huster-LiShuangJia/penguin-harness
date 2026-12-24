@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseManifest } from "@prismshadow/penguin-core/kernel";
 import { PLATFORM_DB_RESOURCE_ID, type Db } from "@prismshadow/penguin-library-db";
-import { installPackageTarballToDirectory } from "@prismshadow/penguin-library-bootstrap/tarball";
+import * as tar from "tar";
 import { packPackageDirectory } from "@prismshadow/penguin-library-plugin/install";
 import { PluginHost } from "@prismshadow/penguin-library-plugin/host";
 import { APP_PLUGINS_DIR } from "../src/hmr/platform.js";
@@ -71,21 +71,10 @@ describe("app-root settings plugin", () => {
     // Boot Setting from the actual npm tarball. A missing chunk must not survive from dev staging.
     const settingDir = path.join(appPluginsDir, SETTING_PKG.name);
     const archive = await packPackageDirectory(SETTING_PKG.dir, workDir);
-    await expect(
-      installPackageTarballToDirectory(archive, path.join(workDir, "ordinary"), SETTING_PKG.name),
-    ).rejects.toThrow(/needs npm to install: it depends on/);
     await fsp.rm(settingDir, { recursive: true });
-    await installPackageTarballToDirectory(archive, settingDir, SETTING_PKG.name, {
-      expectedVersion: SETTING_PKG.version,
-      expectedTop: "package",
-      admissionMode: "entry-closure",
-    });
+    await fsp.mkdir(settingDir, { recursive: true });
+    await tar.x({ file: archive, cwd: settingDir, strip: 1 });
 
-    for (const file of ["package.json", "ifaces.json", "dist/index.js"]) {
-      expect(await fsp.readFile(path.join(settingDir, file))).toEqual(
-        await fsp.readFile(path.join(SETTING_PKG.dir, file)),
-      );
-    }
     appHandle = await createTestApp({ durableDatabase: true, appPluginsDir });
     const session = await loginAdmin(appHandle.app);
     const admin = apiClient(appHandle.app, session.cookie);

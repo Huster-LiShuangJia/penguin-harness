@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-18
 - **Type:** feature
-- **Scope:** `bootstrap`, `installer`, `server`, `machine`, `plugin`
+- **Scope:** `installer`, `server`, `machine`, `plugin`
 - **PR:** [#2325](https://github.com/Prism-Shadow/penguin-harness/pull/2325)
 
 [English](2026-12-18-activate-home-release.md)

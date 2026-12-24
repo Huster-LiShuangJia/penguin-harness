@@ -1,4 +1,4 @@
-/** Exercise the release composer, bootstrap and packed installer at their public boundaries. */
+/** Exercise the release composer, the packed installer at their public boundaries. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -10,7 +10,7 @@ import { it } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import * as tar from "tar";
-import { parseManifest, SUPPORTED_TARGETS } from "../../library/bootstrap/src/manifest.ts";
+import { parseManifest, SUPPORTED_TARGETS } from "../../packages/cli/src/install/manifest.ts";
 import { packArchive } from "../asset-archives.mjs";
 import { composeManifest } from "../pack-harness-release.mjs";
 import { packInstaller } from "../pack-installer.mjs";
@@ -25,7 +25,7 @@ const serverDist = "penguin/lib/node_modules/@prismshadow/penguin-server/dist";
 const version = "1.2.3";
 const hash = (bytes) => createHash("sha512").update(bytes).digest();
 
-it("bootstrap reads the release composer's pins and main on every supported target", () => {
+it("the installer reads the release composer's pins and main on every supported target", () => {
   for (const target of SUPPORTED_TARGETS) {
     const packages = [
       { role: "runtime", name: `@prismshadow/penguin-runtime-node-${target}`, version },
@@ -118,11 +118,12 @@ it("installs a pinned release", { skip }, async (t) => {
   };
   const serverPkg = await archive("host", host, program);
   const ui = await archive("web", web, { "penguin/web/index.html": "<!doctype html>\n" });
-  const pkgJson = (name) =>
+  const pkgJson = (name, scripts) =>
     JSON.stringify({
       name,
       version,
       type: "module",
+      scripts,
       main: "./index.js",
       exports: { ".": { import: "./index.js" } },
     });
@@ -147,8 +148,8 @@ it("installs a pinned release", { skip }, async (t) => {
     outDir: p("installer"),
     manifestPath: release,
   });
-  const { bootstrap } = await import(pathToFileURL(installerPath).href);
-  const stage = (file, dir, cache = "cache") => bootstrap(file, url, p(dir), p(cache));
+  const { stageRelease } = await import(pathToFileURL(installerPath).href);
+  const stage = (file, dir, cache = "cache") => stageRelease(file, url, p(dir), p(cache));
   const install = (file, dir) =>
     run("sh", [scriptPath, "--manifest", file, "--registry", url, "--no-modify-path"], {
       env: {
@@ -176,7 +177,7 @@ it("installs a pinned release", { skip }, async (t) => {
     await missing("cli/penguin/package-manifest.json");
     await assert.rejects(stage(release, "warm"), /must be an empty/);
     await assert.rejects(
-      bootstrap(release, url, p("pin"), p("cache"), {
+      stageRelease(release, url, p("pin"), p("cache"), {
         expectedRuntime: { version: "9.9.9", integrity: node.integrity },
       }),
       /does not match bootstrap runtime pin/,
@@ -236,19 +237,28 @@ it("installs a pinned release", { skip }, async (t) => {
           dependencies: { [lib]: version },
         }),
       });
-      const selectLib = async (code) => {
+      const selectLib = async (code, { main = lib, chunk = "export {};", scripts } = {}) => {
         const library = await archive("library", lib, {
-          "package/package.json": pkgJson(lib),
+          "package/package.json": pkgJson(lib, scripts),
           "package/index.js": code,
-          "package/chunk.js": "export {};",
+          "package/chunk.js": chunk,
         });
-        await stage(await manifest("lib", [node, split, ui, library], lib), "lib");
+        await stage(await manifest("lib", [node, split, ui, library], main), "lib");
         return library;
       };
       await assert.rejects(selectLib("export {};"), /does not export 'hotPlatform'/);
       await assert.rejects(
         selectLib('import "./chunk.js"; export const hotPlatform = {};'),
         /non-builtin static import/,
+      );
+      const reexport = 'export * from "./chunk.js";';
+      await assert.rejects(
+        selectLib(reexport, { main: host, chunk: 'import "hono";' }),
+        /unresolved external dependency/,
+      );
+      await assert.rejects(
+        selectLib(reexport, { main: host, scripts: { install: "exit 0" } }),
+        /install scripts/,
       );
       const library = await selectLib(entry);
       const id = JSON.parse(await fs.readFile(p("lib/penguin/lib/.install-identity.json")));
@@ -324,10 +334,7 @@ it("installs a pinned release", { skip }, async (t) => {
       await tar.c({ gzip: true, cwd: root, file: p("chain.tgz") }, ["package"]);
       const chain = publish("plugin", app, await fs.readFile(p("chain.tgz")));
       const file = await manifest("chain", [node, serverPkg, ui, chain]);
-      await assert.rejects(stage(file, "chain"), {
-        name: "PackageAdmissionError",
-        message: /symlink/,
-      });
+      await assert.rejects(stage(file, "chain"), /symlink/);
       await missing("chain");
     },
   );

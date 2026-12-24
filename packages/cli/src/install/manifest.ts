@@ -29,7 +29,6 @@ export interface Manifest {
   host: ManifestEntry;
   web: ManifestEntry;
   nonRuntime: ManifestEntry[];
-  libraries: Map<string, string>;
 }
 
 export interface ResidentStamp {
@@ -158,19 +157,17 @@ export function parseManifest(bytes: Uint8Array, options?: ParseManifestOptions)
   if (expectedTarget !== undefined && target !== expectedTarget) {
     throw new Error(`invalid manifest target: expected ${expectedTarget}, got ${target}`);
   }
-  const libraries = new Map<string, string>();
   const [runtime, ...nonRuntime] = packages.map(({ role, name, version, integrity }) => {
     const digest = sha512Digest(integrity);
     if (typeof integrity !== "string" || !digest) {
       throw new Error(`invalid sha512 integrity for ${name}`);
     }
-    if (role === "library") libraries.set(name, version);
     return { role, name, version, integrity, blobKey: digest.toString("base64url") };
   });
   if (runtime?.role !== "runtime") throw new Error("first entry must be runtime");
   const host = nonRuntime.find((p) => p.role === "host")!;
   const web = nonRuntime.find((p) => p.role === "web")!;
-  return { version, target, main, runtime, host, web, nonRuntime, libraries };
+  return { version, target, main, runtime, host, web, nonRuntime };
 }
 
 function rolePins(manifest: Manifest, role: "asset" | "plugin"): Record<string, string> {
@@ -182,7 +179,7 @@ function rolePins(manifest: Manifest, role: "asset" | "plugin"): Record<string, 
   );
 }
 
-/** Complete non-library resident identity stamped by cold install (`bootstrap`). */
+/** Complete non-library resident identity stamped by the installer. */
 export function residentStampForManifest(manifest: Manifest): ResidentStamp {
   const mainPkg = manifest.nonRuntime.find((e) => e.name === manifest.main);
   return {

@@ -1,8 +1,7 @@
 /** Discover, validate, and lay a carried harness store into a data root without re-encoding its artifacts. */
 import { createHash } from "node:crypto";
-import { constants, existsSync, readdirSync, lstatSync, readFileSync, type Stats } from "node:fs";
+import { constants, readdirSync, lstatSync, readFileSync, type Stats } from "node:fs";
 import fs from "node:fs/promises";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import zlib from "node:zlib";
@@ -35,21 +34,6 @@ export class CarriedStoreInvalidError extends Error {
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-
-/** The store carried by npm, release tarballs and container program layouts. */
-export function carriedStore(argv1: string | undefined = process.argv[1]): string | null {
-  if (!argv1 || path.basename(path.dirname(argv1)) !== "dist") return null;
-  const beside = path.join(path.dirname(argv1), "hmr");
-  if (existsSync(path.join(beside, "harness.json"))) return beside;
-  // The server publishes import-only exports. Resolve search roots rather than CJS-resolving it.
-  const search =
-    createRequire(path.resolve(argv1)).resolve.paths("@prismshadow/penguin-server") ?? [];
-  for (const modules of search) {
-    const dir = path.join(modules, "@prismshadow", "penguin-server", "dist", "hmr");
-    if (existsSync(path.join(dir, "harness.json"))) return dir;
-  }
-  return null;
-}
 
 function isSafeStorePointer(value: unknown): value is string {
   return typeof value === "string" && value.startsWith("store/") && isSafeRelativePath(value);

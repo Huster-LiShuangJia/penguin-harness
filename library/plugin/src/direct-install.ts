@@ -70,10 +70,11 @@ import { isInstallCancelled, throwIfCancelled } from "./install-cancel.js";
 import { parsePluginSource } from "./source.js";
 import {
   collidingPaths,
-  installPackageTarballToDirectory,
-  PackageAdmissionError,
+  extractPackage,
+  markPackageBins,
+  TarballError,
   type TarballFile,
-} from "@prismshadow/penguin-library-bootstrap/tarball";
+} from "./tarball.js";
 import { pickRegistryVersion, savedRange, type RegistryDocument } from "./version-pick.js";
 
 /** The registry a deployment that names none installs from — npm's own default. */
@@ -187,7 +188,7 @@ async function downloadVerifiedTarball(
   throw new WalkError(failures.join("; "), null);
 }
 
-/** Parses, vets, and marks `bin` targets executable via the single tarball admission owner. */
+/** Parses, vets, and marks `bin` targets executable on a streaming-extracted package directory. */
 async function extractAndVetTarball(
   label: string,
   tarballPath: string,
@@ -196,25 +197,24 @@ async function extractAndVetTarball(
   expectedVersion: string | null,
   io: WithoutNpm,
 ): Promise<{ manifest: PackageManifest; version: string }> {
+  let extracted;
   try {
-    const { manifest, version } = await installPackageTarballToDirectory(
-      tarballPath,
-      stagedDir,
-      expectedName,
-      {
-        label,
-        expectedVersion,
-        maxUnpackedBytes: io.limits?.unpackedMaxBytes,
-      },
-    );
-    return { manifest, version };
+    extracted = await extractPackage(tarballPath, stagedDir, expectedName, expectedVersion, {
+      maxUnpackedBytes: io.limits?.unpackedMaxBytes,
+    });
   } catch (err) {
-    if (err instanceof PackageAdmissionError) {
-      if (err.reasons !== undefined) throw needsNpm(err.label, err.reasons, io);
-      throw refusal(err.message);
-    }
+    if (err instanceof TarballError) throw refusal(`${label}: ${err.message}`);
     throw err;
   }
+  const { manifest, version } = extracted;
+  admit(
+    expectedVersion === null ? `${expectedName}@${version}` : label,
+    manifest,
+    extracted.hasBindingGyp,
+    io,
+  );
+  await markPackageBins(stagedDir, manifest, extracted.files);
+  return { manifest, version };
 }
 
 /**

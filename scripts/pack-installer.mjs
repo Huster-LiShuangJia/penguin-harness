@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-/** Bundle library/bootstrap/src/cli.ts into installer.mjs and emit a SHA-512-pinned install.sh pair. */
+/** Bundle packages/cli/src/install/installer.ts into installer.mjs and emit a SHA-512-pinned install.sh pair. */
 import { createHash } from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 import { atomicWriteFile } from "../packages/core/src/internal/atomic-write.ts";
-import { parseManifest } from "../library/bootstrap/src/manifest.ts";
+import { parseManifest } from "../packages/cli/src/install/manifest.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const POSIX_TARGET_RE = /^(?:linux|darwin)-(?:x64|arm64)$/;
@@ -32,7 +32,7 @@ function stampOnce(src, name, value) {
   return parts.join(`PINNED_${name}="${value}"`);
 }
 
-/** Bundles library/bootstrap/src/cli.ts into installer.mjs and stamps installer + runtime pins into install.sh. */
+/** Bundles packages/cli/src/install/installer.ts into installer.mjs and stamps installer + runtime pins into install.sh. */
 export async function packInstaller({ outDir, manifestPath, installerUrl } = {}) {
   if (typeof outDir !== "string" || !outDir) throw new Error("outDir must be a non-empty path");
   if (typeof manifestPath !== "string" || !manifestPath) {
@@ -50,7 +50,7 @@ export async function packInstaller({ outDir, manifestPath, installerUrl } = {})
   }
 
   const built = esbuild.buildSync({
-    entryPoints: ["library/bootstrap/src/cli.ts"],
+    entryPoints: ["packages/cli/src/install/installer.ts"],
     outfile: "installer.mjs",
     bundle: true,
     format: "esm",

@@ -14,7 +14,6 @@ import type { Manifest } from "@prismshadow/penguin-hmr/manifest";
 import {
   assertNoSymlinkChain,
   CarriedStoreInvalidError,
-  carriedStore,
   carriedStorePointers,
   inspectCarriedSelection,
   layCarriedStore,
@@ -22,9 +21,9 @@ import {
   validateCarriedSelection,
   type CarriedSource,
   type ValidationResult,
-} from "@prismshadow/penguin-library-bootstrap/carried-store";
+} from "@prismshadow/penguin-library-machine/carried-store";
 import { acquireRootOwner, type RootOwner, type ServerLock } from "./lock.js";
-export { carriedStore as carriedBody };
+export { carriedStore as carriedBody } from "@prismshadow/penguin-library-machine/install-server";
 
 export type SyncOutcome =
   | { kind: "copied"; source: CarriedSource }

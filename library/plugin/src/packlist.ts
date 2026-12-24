@@ -25,7 +25,7 @@
  */
 import path from "node:path";
 import { Minimatch } from "minimatch";
-import { normalizedBins } from "@prismshadow/penguin-library-bootstrap/tarball";
+import { normalizedBins } from "./package-bin.js";
 
 export { normalizedBins };
 
