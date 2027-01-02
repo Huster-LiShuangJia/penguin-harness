@@ -280,19 +280,26 @@ const WORKBENCH_STATE_TMP_RE = /^state\.json\.penguin-tmp[A-Za-z0-9_-]+$/;
  * and remain forbidden / treated as tampering.
  */
 /**
- * Returns true ONLY for transient host staging files written by `writeState`
- * (`workbenches/<id>/state.json.penguin-tmp<random>`). Used to tolerate benign `ENOENT`
- * when `writeState` atomically renames its staging file into `state.json` between `readdir`
- * and `lstat`, while keeping sealed source files and fixed-name `state.json.tmp` fail-closed.
+ * Returns true ONLY for excluded transient host staging files under `workbenches/<id>/`:
+ * - `workbenches/<id>/state.json.penguin-tmp<random>` (atomic staging file from `writeState`)
+ * - `workbenches/<id>/.build/status.json.tmp` (atomic staging file from `writeLoadStatus`)
+ *
+ * Used to tolerate benign `ENOENT` when the host atomically renames one of these excluded runtime
+ * staging files between `readdir` and `lstat`, while keeping sealed source files, fixed-name
+ * `workbenches/<id>/state.json.tmp`, and symlinks fail-closed.
  */
 function isExcludedWorkbenchStagingTempFile(relPath: string): boolean {
   const parts = relPath.split("/");
-  return (
-    parts.length === 3 &&
-    parts[0] === "workbenches" &&
-    Boolean(parts[1]) &&
-    WORKBENCH_STATE_TMP_RE.test(parts[2]!)
-  );
+  if (parts.length < 3 || parts[0] !== "workbenches" || !parts[1]) {
+    return false;
+  }
+  if (parts.length === 3 && WORKBENCH_STATE_TMP_RE.test(parts[2]!)) {
+    return true;
+  }
+  if (parts.length === 4 && parts[2] === ".build" && parts[3] === "status.json.tmp") {
+    return true;
+  }
+  return false;
 }
 
 function isExcludedWorkbenchRuntimePath(relPath: string): boolean {
@@ -697,7 +704,10 @@ async function readEvolutionFreezeRegistry(
       "freeze registry agents field must be an object.",
     );
   }
-  const agents: Record<string, EvolutionFreezeCommitment> = {};
+  const agents: Record<string, EvolutionFreezeCommitment> = Object.create(null) as Record<
+    string,
+    EvolutionFreezeCommitment
+  >;
   for (const [aid, rawEntry] of Object.entries(rawAgents as Record<string, unknown>)) {
     if (rawEntry === null || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
       throw new EvolutionFreezeInvalidSealError(
@@ -849,7 +859,7 @@ export async function readEvolutionFreezeCommitment(
   if (!usesCanonicalRegistry(coords)) return null;
   const reg = await readEvolutionFreezeRegistry(coords.root, coords.projectId, coords.agentId);
   if (reg === null) return null;
-  return reg.agents[coords.agentId] ?? null;
+  return Object.hasOwn(reg.agents, coords.agentId) ? (reg.agents[coords.agentId] ?? null) : null;
 }
 
 async function writeEvolutionFreezeCommitment(
@@ -864,13 +874,15 @@ async function writeEvolutionFreezeCommitment(
       coords.projectId,
       coords.agentId,
     );
+    const mergedAgents = Object.assign(
+      Object.create(null) as Record<string, EvolutionFreezeCommitment>,
+      existing?.agents,
+    );
+    mergedAgents[coords.agentId] = commitment;
     const next: EvolutionFreezeRegistry = {
       schema_version: EVOLUTION_FREEZE_SCHEMA_VERSION,
       project_id: coords.projectId,
-      agents: {
-        ...(existing?.agents ?? {}),
-        [coords.agentId]: commitment,
-      },
+      agents: mergedAgents,
     };
     await atomicWriteFile(regFile, `${JSON.stringify(next, null, 2)}\n`, {
       mode: 0o600,
@@ -888,8 +900,11 @@ async function clearEvolutionFreezeCommitment(coords: EvolutionFreezeAgentCoords
       coords.projectId,
       coords.agentId,
     );
-    if (existing === null || !(coords.agentId in existing.agents)) return;
-    const remaining = { ...existing.agents };
+    if (existing === null || !Object.hasOwn(existing.agents, coords.agentId)) return;
+    const remaining = Object.assign(
+      Object.create(null) as Record<string, EvolutionFreezeCommitment>,
+      existing.agents,
+    );
     delete remaining[coords.agentId];
     const next: EvolutionFreezeRegistry = {
       schema_version: EVOLUTION_FREEZE_SCHEMA_VERSION,
@@ -907,9 +922,14 @@ async function clearEvolutionFreezeCommitment(coords: EvolutionFreezeAgentCoords
  * Inspects `<agentDir>/evolution_freeze_audit.jsonl` for its latest lifecycle transition
  * (`"freeze"` or `"unfreeze"`). Fails closed on symlinks or corrupt JSONL.
  */
-async function readLatestFreezeAuditTransition(
+interface LatestFreezeAuditLifecycle {
+  event: "freeze" | "unfreeze";
+  surface_root_digest?: string;
+}
+
+async function readLatestFreezeAuditLifecycle(
   coords: EvolutionFreezeAgentCoords,
-): Promise<"freeze" | "unfreeze" | null> {
+): Promise<LatestFreezeAuditLifecycle | null> {
   const auditFile = auditPathFor(coords);
   let st: Awaited<ReturnType<typeof fs.lstat>>;
   try {
@@ -939,7 +959,7 @@ async function readLatestFreezeAuditTransition(
       `failed to read freeze audit log: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  let latest: "freeze" | "unfreeze" | null = null;
+  let latest: LatestFreezeAuditLifecycle | null = null;
   for (const line of raw.split("\n")) {
     const trimmed = line.trim();
     if (trimmed.length === 0) continue;
@@ -960,12 +980,25 @@ async function readLatestFreezeAuditTransition(
         "freeze audit log entry must be a JSON object.",
       );
     }
-    const ev = (parsed as Record<string, unknown>)["event"];
+    const rec = parsed as Record<string, unknown>;
+    const ev = rec["event"];
     if (ev === "freeze" || ev === "unfreeze") {
-      latest = ev;
+      const digestRaw = rec["surface_root_digest"];
+      latest = {
+        event: ev,
+        ...(typeof digestRaw === "string" && SHA256_HEX_PATTERN.test(digestRaw)
+          ? { surface_root_digest: digestRaw }
+          : {}),
+      };
     }
   }
   return latest;
+}
+
+async function readLatestFreezeAuditTransition(
+  coords: EvolutionFreezeAgentCoords,
+): Promise<"freeze" | "unfreeze" | null> {
+  return (await readLatestFreezeAuditLifecycle(coords))?.event ?? null;
 }
 
 /**
@@ -1498,7 +1531,8 @@ export async function unfreezeAgentEvolution(
   const unfrozenBy = validateHumanActor(opts.unfrozenBy, "unfrozenBy");
   const reason = validateReason(opts.reason);
   const commitment = await readEvolutionFreezeCommitment(opts);
-  const auditTransition = await readLatestFreezeAuditTransition(opts);
+  const latestAudit = await readLatestFreezeAuditLifecycle(opts);
+  const auditTransition = latestAudit?.event ?? null;
 
   let previousSeal: EvolutionFreezeSeal | null = null;
   let sealCorruptReason: string | undefined;
@@ -1523,7 +1557,10 @@ export async function unfreezeAgentEvolution(
   }
 
   const nowIso = (opts.now ? opts.now() : new Date()).toISOString();
-  const prevDigest = previousSeal?.surface_root_digest ?? commitment?.surface_root_digest;
+  const prevDigest =
+    previousSeal?.surface_root_digest ??
+    commitment?.surface_root_digest ??
+    (latestAudit?.event === "freeze" ? latestAudit.surface_root_digest : undefined);
   await appendEvolutionFreezeAudit(opts, {
     timestamp: nowIso,
     event: "unfreeze",

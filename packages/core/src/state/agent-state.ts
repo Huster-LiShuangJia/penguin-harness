@@ -32,6 +32,7 @@ import {
   readsVaultReferences,
 } from "../environment/mcp/config.js";
 import { atomicWriteFile } from "../internal/atomic-write.js";
+import { hasEvolutionFreezeSeal, verifyAgentEvolutionFreeze } from "./evolution-freeze.js";
 import {
   assertPluginWorkbenchesInstallable,
   installPluginWorkbenches,
@@ -308,6 +309,15 @@ export async function loadAgentState(opts?: {
 
   if (!opts?.init) {
     throw new Error(`Agent State is not initialized: ${configPath} does not exist.`);
+  }
+
+  // Guard against overwriting existing files (such as AGENTS.md) when restoring an incomplete
+  // frozen Agent directory whose system_config.yaml is missing.
+  if (await hasEvolutionFreezeSeal({ root, projectId, agentId })) {
+    await verifyAgentEvolutionFreeze({ root, projectId, agentId }, { actor: "agent_state_init" });
+    throw new Error(
+      `Refusing to initialize frozen Agent "${projectId}/${agentId}": ${configPath} does not exist.`,
+    );
   }
 
   // Init path: create the directory structure and write default config (preset only takes effect here).

@@ -16,6 +16,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { rekeyWorkspaceMemory } from "../src/state/layout-migration/rekey-memory.js";
+import { WORKSPACE_MARKER_FILENAME, workspaceMemoryKeyForRealPath } from "../src/state/memory.js";
 import type { AmspRecord } from "@prismshadow/amsp/records";
 import {
   DEFAULT_AGENT_ID,
@@ -1738,5 +1740,272 @@ describe("Durable freeze commitment and restart determination (PRFC-0033)", () =
     );
     await fs.rm(fakeTmpLink, { force: true });
     expect((await verifyAgentEvolutionFreeze(coords())).frozen).toBe(true);
+  });
+
+  it("refuses createAgent default re-init and preserves AGENTS.md when a frozen Agent is missing system_config.yaml", async () => {
+    const agentId = "ops-restore";
+    await createAgent({ root: tmpRoot, projectId: DEFAULT_PROJECT_ID, agentId });
+    const stateDir = agentStateDir(tmpRoot, DEFAULT_PROJECT_ID, agentId);
+    const customAgentsMd = "# Production Compliance Rules\nNever delete customer records.\n";
+    await fs.writeFile(path.join(stateDir, "AGENTS.md"), customAgentsMd, "utf8");
+
+    await freezeAgentEvolution({
+      root: tmpRoot,
+      projectId: DEFAULT_PROJECT_ID,
+      agentId,
+      frozenBy: "alice@example.com",
+      reason: "freeze ops-restore before simulated incomplete backup restore",
+    });
+
+    // Simulate an incomplete backup restore missing system_config.yaml
+    await fs.rm(path.join(stateDir, "system_config.yaml"));
+
+    await expect(
+      createAgent({ root: tmpRoot, projectId: DEFAULT_PROJECT_ID, agentId }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof EvolutionFreezeTamperedError &&
+        err.drift.removed.includes("system_config.yaml"),
+    );
+
+    // Original AGENTS.md MUST remain completely intact (never truncated or replaced with default)
+    expect(await fs.readFile(path.join(stateDir, "AGENTS.md"), "utf8")).toBe(customAgentsMd);
+    await expect(fs.stat(path.join(stateDir, "system_config.yaml"))).rejects.toThrow();
+  });
+
+  it("tolerates concurrent writeLoadStatus (.build/status.json.tmp) renames while keeping source and symlinks fail-closed", async () => {
+    await createAgent({ root: tmpRoot });
+    const stateDir = agentStateDir(tmpRoot, DEFAULT_PROJECT_ID, DEFAULT_AGENT_ID);
+    const wbDir = path.join(stateDir, "workbenches", "ops-board");
+    const buildDir = path.join(wbDir, ".build");
+    await fs.mkdir(buildDir, { recursive: true });
+    await fs.writeFile(
+      path.join(wbDir, "package.json"),
+      JSON.stringify({ name: "ops-board", version: "0.1.0" }, null, 2),
+      "utf8",
+    );
+    await fs.writeFile(path.join(wbDir, "index.ts"), "export default { modules: {} };\n", "utf8");
+    await fs.writeFile(path.join(wbDir, "state.json.tmp"), "source-template-v1\n", "utf8");
+
+    await freezeAgentEvolution({
+      ...coords(),
+      frozenBy: "alice@example.com",
+      reason: "freeze agent before concurrent writeLoadStatus + verify",
+    });
+
+    const statusFile = path.join(buildDir, "status.json");
+    const statusTmp = `${statusFile}.tmp`;
+
+    // 1. Real concurrent stress: 250 writeLoadStatus atomic updates interleaved with 80 verifications
+    const writer = (async () => {
+      for (let i = 0; i < 250; i++) {
+        await fs.writeFile(
+          statusTmp,
+          JSON.stringify({ ok: true, revision: `rev-${i}`, checkedAt: new Date().toISOString() }),
+          "utf8",
+        );
+        await fs.rename(statusTmp, statusFile);
+      }
+    })();
+    const verifier = (async () => {
+      for (let i = 0; i < 80; i++) {
+        const res = await verifyAgentEvolutionFreeze(coords());
+        expect(res.frozen).toBe(true);
+      }
+    })();
+    await Promise.all([writer, verifier]);
+
+    // 2. Deterministic TOCTOU: readdir observes .build/status.json.tmp, then host renames it right before lstat
+    await fs.writeFile(statusTmp, JSON.stringify({ ok: true, revision: "det-race" }), "utf8");
+    const realLstat = fs.lstat.bind(fs);
+    let raced = false;
+    const lstatSpy = vi.spyOn(fs, "lstat").mockImplementation(async (targetPath, options) => {
+      if (!raced && String(targetPath) === statusTmp) {
+        raced = true;
+        await fs.rename(statusTmp, statusFile);
+      }
+      return realLstat(targetPath, options as never);
+    });
+    try {
+      const res = await verifyAgentEvolutionFreeze(coords());
+      expect(res.frozen).toBe(true);
+      expect(raced).toBe(true);
+    } finally {
+      lstatSpy.mockRestore();
+    }
+
+    // 3. Symlink at .build/status.json.tmp STILL fails closed
+    await fs.symlink(path.join(tmpRoot, "outside.txt"), statusTmp);
+    await expect(verifyAgentEvolutionFreeze(coords())).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof EvolutionFreezeTamperedError &&
+        err.drift.symlinks.includes("workbenches/ops-board/.build/status.json.tmp"),
+    );
+    await fs.rm(statusTmp, { force: true });
+    expect((await verifyAgentEvolutionFreeze(coords())).frozen).toBe(true);
+  });
+
+  it("skips frozen Agents in rekeyWorkspaceMemory while still rekeying unfrozen sibling Agents", async () => {
+    const frozenId = "frozen-worker";
+    const mutableId = "mutable-worker";
+    await createAgent({ root: tmpRoot, projectId: DEFAULT_PROJECT_ID, agentId: frozenId });
+    await createAgent({ root: tmpRoot, projectId: DEFAULT_PROJECT_ID, agentId: mutableId });
+
+    const oldWs = path.join(tmpRoot, "ws-old");
+    const newWs = path.join(tmpRoot, "ws-new");
+    await fs.mkdir(oldWs, { recursive: true });
+    const oldRealWs = await fs.realpath(oldWs);
+    const oldKey = workspaceMemoryKeyForRealPath(oldRealWs);
+
+    for (const aid of [frozenId, mutableId]) {
+      const scopeDir = path.join(agentStateDir(tmpRoot, DEFAULT_PROJECT_ID, aid), "memory", oldKey);
+      await fs.mkdir(scopeDir, { recursive: true });
+      await fs.writeFile(path.join(scopeDir, WORKSPACE_MARKER_FILENAME), `${oldRealWs}\n`, "utf8");
+      await fs.writeFile(path.join(scopeDir, "MEMORY.md"), `# Notes for ${aid}\n`, "utf8");
+    }
+
+    await freezeAgentEvolution({
+      root: tmpRoot,
+      projectId: DEFAULT_PROJECT_ID,
+      agentId: frozenId,
+      frozenBy: "alice@example.com",
+      reason: "freeze frozen-worker before workspace move",
+    });
+    expect(
+      (
+        await verifyAgentEvolutionFreeze({
+          root: tmpRoot,
+          projectId: DEFAULT_PROJECT_ID,
+          agentId: frozenId,
+        })
+      ).frozen,
+    ).toBe(true);
+
+    // Move workspace and run rekeyWorkspaceMemory
+    await fs.rename(oldWs, newWs);
+    const newRealWs = await fs.realpath(newWs);
+    const newKey = workspaceMemoryKeyForRealPath(newRealWs);
+    const logs: string[] = [];
+    await rekeyWorkspaceMemory(tmpRoot, [{ from: oldWs, to: newWs }], (line) => logs.push(line));
+
+    // Frozen Agent's memory MUST remain untouched and verify cleanly
+    expect(
+      (
+        await verifyAgentEvolutionFreeze({
+          root: tmpRoot,
+          projectId: DEFAULT_PROJECT_ID,
+          agentId: frozenId,
+        })
+      ).frozen,
+    ).toBe(true);
+    expect(logs.some((l) => l.includes(frozenId) && l.includes("frozen"))).toBe(true);
+
+    // Unfrozen sibling Agent's workspace memory MUST still be rekeyed to the new key
+    const mutableNewScope = path.join(
+      agentStateDir(tmpRoot, DEFAULT_PROJECT_ID, mutableId),
+      "memory",
+      newKey,
+    );
+    expect(await fs.readFile(path.join(mutableNewScope, "MEMORY.md"), "utf8")).toBe(
+      `# Notes for ${mutableId}\n`,
+    );
+  });
+
+  it("isolates Object.prototype key names like 'constructor' from sibling frozen Agents in the Project registry", async () => {
+    await createAgent({ root: tmpRoot, projectId: DEFAULT_PROJECT_ID, agentId: "constructor" });
+    await createAgent({ root: tmpRoot, projectId: DEFAULT_PROJECT_ID, agentId: "editor" });
+
+    const constructorCoords = {
+      root: tmpRoot,
+      projectId: DEFAULT_PROJECT_ID,
+      agentId: "constructor",
+    };
+    const editorCoords = {
+      root: tmpRoot,
+      projectId: DEFAULT_PROJECT_ID,
+      agentId: "editor",
+    };
+
+    expect(await hasEvolutionFreezeSeal(constructorCoords)).toBe(false);
+    await freezeAgentEvolution({
+      ...editorCoords,
+      frozenBy: "alice@example.com",
+      reason: "freeze only editor",
+    });
+
+    // Freezing 'editor' MUST NOT affect 'constructor' via Object.prototype.constructor lookup
+    expect(await hasEvolutionFreezeSeal(constructorCoords)).toBe(false);
+    expect((await verifyAgentEvolutionFreeze(constructorCoords)).frozen).toBe(false);
+    expect((await verifyAgentEvolutionFreeze(editorCoords)).frozen).toBe(true);
+
+    // Freezing and unfreezing 'constructor' itself also works cleanly without impacting 'editor'
+    await freezeAgentEvolution({
+      ...constructorCoords,
+      frozenBy: "alice@example.com",
+      reason: "freeze constructor directly",
+    });
+    expect(await hasEvolutionFreezeSeal(constructorCoords)).toBe(true);
+    expect((await verifyAgentEvolutionFreeze(constructorCoords)).frozen).toBe(true);
+    await unfreezeAgentEvolution({
+      ...constructorCoords,
+      unfrozenBy: "alice@example.com",
+      reason: "unfreeze constructor directly",
+    });
+    expect(await hasEvolutionFreezeSeal(constructorCoords)).toBe(false);
+    expect((await verifyAgentEvolutionFreeze(editorCoords)).frozen).toBe(true);
+  });
+
+  it("preserves original surface_root_digest from unclosed freeze audit line during audit-only emergency recovery", async () => {
+    await createAgent({ root: tmpRoot });
+    const seal = await freezeAgentEvolution({
+      ...coords(),
+      frozenBy: "alice@example.com",
+      reason: "freeze before audit-only emergency recovery test",
+    });
+
+    // Remove both seal file and project freeze registry, leaving ONLY the unclosed freeze audit entry
+    await fs.rm(
+      path.join(
+        tmpRoot,
+        "projects",
+        DEFAULT_PROJECT_ID,
+        "agents",
+        DEFAULT_AGENT_ID,
+        "evolution_freeze.json",
+      ),
+    );
+    await fs.rm(
+      path.join(tmpRoot, "projects", DEFAULT_PROJECT_ID, "evolution_freeze_registry.json"),
+    );
+
+    expect(await hasEvolutionFreezeSeal(coords())).toBe(true);
+    await expect(verifyAgentEvolutionFreeze(coords())).rejects.toBeInstanceOf(
+      EvolutionFreezeMissingSealError,
+    );
+
+    await unfreezeAgentEvolution({
+      ...coords(),
+      unfrozenBy: "alice@example.com",
+      reason: "CHG-RECOVER-001: recover after accidental seal and registry deletion",
+      allowMissingSealRecovery: true,
+    });
+
+    const auditFile = path.join(
+      tmpRoot,
+      "projects",
+      DEFAULT_PROJECT_ID,
+      "agents",
+      DEFAULT_AGENT_ID,
+      "evolution_freeze_audit.jsonl",
+    );
+    const lines = (await fs.readFile(auditFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const last = lines[lines.length - 1]!;
+    expect(last["event"]).toBe("unfreeze");
+    expect(last["surface_root_digest"]).toBe(seal.surface_root_digest);
+    expect((last["detail"] as Record<string, unknown>)["recovered_missing_seal"]).toBe(true);
+    expect(await hasEvolutionFreezeSeal(coords())).toBe(false);
   });
 });

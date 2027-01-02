@@ -21,6 +21,7 @@ import {
   WORKSPACE_MARKER_FILENAME,
   workspaceMemoryKeyForRealPath,
 } from "../memory.js";
+import { hasEvolutionFreezeSeal } from "../evolution-freeze.js";
 import { agentsDirFrom } from "../paths.js";
 import { listProjectDirs, type ProjectDirEntry } from "../project-dirs.js";
 import type { PathMove } from "./journal.js";
@@ -59,7 +60,14 @@ export async function rekeyWorkspaceMemory(
   for (const { id: projectId, dir: projectRoot } of projects ?? (await listProjectDirs(root))) {
     const agentsRoot = agentsDirFrom(projectRoot);
     for (const agentId of await childNames(agentsRoot)) {
-      const memory = path.join(agentsRoot, agentId, "agent_state", "memory");
+      const agentRoot = path.join(agentsRoot, agentId);
+      if (await hasEvolutionFreezeSeal({ root, projectId, agentId, agentDir: agentRoot })) {
+        log(
+          `[layout] ${projectId}/${agentId}: skipping workspace memory rekey because agent evolution is frozen`,
+        );
+        continue;
+      }
+      const memory = path.join(agentRoot, "agent_state", "memory");
       for (const key of await childNames(memory)) {
         if (key === USER_SCOPE_KEY) continue;
         const marker = await readWorkspaceMarker(path.join(memory, key));
